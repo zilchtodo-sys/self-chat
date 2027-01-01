@@ -14,8 +14,8 @@ P.createEl = function (tag, o = {}) {
 P.createDiv = function (o) { return this.createEl('div', o); };
 P.createSpan = function (o) { return this.createEl('span', o); };
 P.empty = function () { this.replaceChildren(); };
-P.addClass = function (c) { this.classList.add(c); };
-P.removeClass = function (c) { this.classList.remove(c); };
+P.addClass = function (...c) { this.classList.add(...c); };
+P.removeClass = function (...c) { this.classList.remove(...c); };
 P.hasClass = function (c) { return this.classList.contains(c); };
 P.toggleClass = function (c, on) { this.classList.toggle(c, on); };
 P.setText = function (t) { this.textContent = t; };
@@ -31,6 +31,13 @@ const ICONS = {
   'book-open': 'M3 5c4-1 7 0 9 2c2-2 5-3 9-2v13c-4-1-7 0-9 2c-2-2-5-3-9-2zM12 7v13', files: 'M8 3h8l4 4v10H8zM16 3v4h4M8 7H4v14h11v-4', 'layout-grid': 'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z',
   'message-square': 'M4 4h16v12H9l-5 4z', 'refresh-cw': 'M20 11a8 8 0 1 0-2 6M20 4v7h-7', sticker: 'M14 3H5v18h14V8zM14 3v5h5M8 14c2 3 6 3 8 0', music: 'M9 18V5l11-2v13M9 18a3 3 0 1 1-3-3h3M20 16a3 3 0 1 1-3-3h3',
   repeat: 'M17 3l4 4-4 4M3 11V7h18M7 21l-4-4 4-4M21 13v4H3', 'arrow-left-right': 'M7 8h14l-4-4M17 16H3l4 4', pin: 'M9 3h6l-1 7 4 4H6l4-4zM12 14v7', circle: 'M12 6a6 6 0 1 0 0 12a6 6 0 0 0 0-12',
+  undo: 'M9 7L4 12l5 5M4 12h11a5 5 0 0 1 0 10', redo: 'M15 7l5 5-5 5M20 12H9a5 5 0 0 0 0 10', check: 'M5 13l5 5L19 7', shuffle: 'M3 7h4l10 10h4M3 17h4l3-3M14 10l3-3h4M18 4l3 3-3 3M18 14l3 3-3 3',
+  'skip-forward': 'M5 6l9 6-9 6zM18 6v12', 'alert-circle': 'M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18M12 8v5M12 16v.5', reply: 'M10 8V4L3 11l7 7v-4c6 0 9 2 11 6c0-7-4-12-11-12z', 'map-pin': 'M12 21s-7-6-7-11a7 7 0 0 1 14 0c0 5-7 11-7 11M12 8a2 2 0 1 0 0 4a2 2 0 0 0 0-4',
+  heart: 'M12 20S3 14.500 3 8.500a4.500 4.500 0 0 1 9-1.500a4.500 4.500 0 0 1 9 1.500C21 14.500 12 20 12 20z', upload: 'M12 16V4M7 9l5-5 5 5M5 20h14', 'volume-2': 'M4 9h4l5-4v14l-5-4H4zM17 9a4 4 0 0 1 0 6M19 6a8 8 0 0 1 0 12',
+  palette: 'M12 3a9 9 0 1 0 0 18c2 0 2-1.500 1.500-2.500s0-2.500 1.500-2.500h2a4 4 0 0 0 4-4c0-5-4-9-9-9M7 11v.5M10 7v.5M15 7v.5', sun: 'M12 8a4 4 0 1 0 0 8a4 4 0 0 0 0-8M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.500 1.500M17.500 17.500L19 19M19 5l-1.500 1.500M6.500 17.500L5 19',
+  moon: 'M20 14A8 8 0 1 1 10 4a7 7 0 0 0 10 10z', 'sun-moon': 'M12 8a3 3 0 1 0 4 4a4 4 0 0 1-4-4M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.500 1.500M17.500 17.500L19 19M19 5l-1.500 1.500M6.500 17.500L5 19', type: 'M4 7V4h16v3M12 4v16M9 20h6',
+  layers: 'M12 3l9 5-9 5-9-5zM3 13l9 5 9-5', globe: 'M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18', 'sticky-note': 'M4 4h16v11l-5 5H4zM15 20v-5h5', video: 'M3 6h12v12H3zM15 10l6-3v10l-6-3', info: 'M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18M12 11v5M12 8v.5',
+  'external-link': 'M14 4h6v6M20 4l-9 9M18 14v6H4V6h6', maximize: 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5',
   settings: 'M12 9a3 3 0 1 0 0 6a3 3 0 0 0 0-6M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2'
 };
 const setIcon = (el, name) => {
@@ -88,7 +95,7 @@ const vault = {
 
 // ---------- little UI pieces ----------
 const layers = []; // things the back button can close, newest last
-const layer = (close) => { layers.push(close); return () => { const i = layers.indexOf(close); if (i >= 0) layers.splice(i, 1); }; };
+const layer = window.selfChatLayer = (close) => { layers.push(close); return () => { const i = layers.indexOf(close); if (i >= 0) layers.splice(i, 1); }; };
 
 class Notice {
   constructor(text) {
@@ -107,6 +114,7 @@ class Modal {
     const done = bar.createEl('button', { cls: 'sheet-done', text: 'Done' });
     done.onclick = () => this.close();
     this.contentEl = sheet.createDiv('sheet-body');
+    this.modalEl = sheet; this.containerEl = this.shade;
     this.shade.onclick = (e) => { if (e.target === this.shade) this.close(); };
   }
   open() { document.body.appendChild(this.shade); this.drop = layer(() => this.close()); this.onOpen(); if (/^(Ask|Confirm)/.test(this.constructor.name)) this.shade.querySelector('.sheet-done').textContent = 'Cancel'; }

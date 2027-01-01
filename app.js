@@ -1,6 +1,7 @@
 (() => {
 const module = {};
 const require = () => window.obsidian;
+window.SELFCHAT_APP = true;
 const { Plugin, TextFileView, Modal, Setting, Menu, Notice, setIcon, normalizePath, requestUrl, ItemView, loadPdfJs, Platform } = require('obsidian');
 
 const VIEW = 'self-chat-view';
@@ -15,6 +16,9 @@ const defaults = () => ({
   avatar: '',
   myAvatar: '',
   status: '',
+  noteTime: 0,
+  noteSong: '',
+  notePlace: '',
   pinned: false,
   style: { preset: 'classic', shape: 'imessage', song: 'card', side: 14, size: 16, receipts: true, avatars: false, tail: true, radius: 18, outline: false, outlineColor: '#8e8e93', outlineWidth: 1, font: 'system', customFont: '', fontFile: '' },
   sounds: { send: '', receive: '' },
@@ -29,7 +33,7 @@ const readTheme = (old = {}) => {
   for (const k of Object.keys(p.light)) if (old[k] && old[k] !== p.light[k]) p.light[k] = old[k];
   for (const mode of ['light', 'dark']) Object.assign(p[mode], old.palettes && old.palettes[mode]);
   const mode = old.mode || (old.follow === false ? (old.dark ? 'dark' : 'light') : 'plugin');
-  return { mode, bgImage: old.bgImage || '', palettes: p };
+  return { mode, bgImage: old.bgImage || '', blur: old.blur || 0, palettes: p };
 };
 let PLUGIN = null;
 const isDark = (t) => {
@@ -196,14 +200,30 @@ async function linkPreview(url) {
   let title = '', image = '', site = hostOf(url);
   if (isYouTube(url)) {
     const id = (url.match(/(?:youtu\.be\/|[?&]v=|shorts\/|live\/|embed\/)([\w-]{11})/) || [])[1];
-    const j = await getJson('https://noembed.com/embed?url=' + encodeURIComponent(url));
+    const j = await getJson((APP ? 'https://noembed.com/embed?url=' : 'https://www.youtube.com/oembed?format=json&url=') + encodeURIComponent(url));
     if (j.error) throw new Error(j.error);
     title = j.title; site = j.author_name || site;
-    image = id ? `https://i.ytimg.com/vi/${id}/hqdefault.jpg` : j.thumbnail_url || '';
+    image = APP && id ? `https://i.ytimg.com/vi/${id}/hqdefault.jpg` : j.thumbnail_url;
   } else {
-    const j = await getJson('https://api.microlink.io/?url=' + encodeURIComponent(url));
-    if (j.status !== 'success') throw new Error('No preview');
-    title = j.data.title || site; image = (j.data.image && j.data.image.url) || ''; site = j.data.publisher || site;
+    if (APP) {
+      const j = await getJson('https://api.microlink.io/?url=' + encodeURIComponent(url));
+      if (j.status !== 'success') throw new Error('No preview');
+      title = j.data.title || site; image = (j.data.image && j.data.image.url) || ''; site = j.data.publisher || site;
+    } else {
+    const r = await requestUrl({ url, throw: false });
+    if (r.status >= 400) throw new Error('HTTP ' + r.status);
+    const doc = new DOMParser().parseFromString(r.text, 'text/html');
+    const meta = (...keys) => {
+      for (const k of keys) {
+        const el = doc.querySelector(`meta[property="${k}"], meta[name="${k}"]`);
+        if (el && el.content) return el.content;
+      }
+      return '';
+    };
+    title = meta('og:title', 'twitter:title') || (doc.querySelector('title') || {}).textContent || site;
+    image = meta('og:image', 'twitter:image');
+    if (image) image = new URL(image, url).href;
+    }
   }
   if (!/^https?:/i.test(image)) image = '';
   let color = '#6e6e73';
@@ -611,57 +631,494 @@ async function epubReader(buffer) {
   };
 }
 
-class PluginSettingsModal extends Modal {
-  constructor(plugin) { super(plugin.app); this.plugin = plugin; this.pick = { theme: 'keep', font: 'keep', fresh: true }; }
+// ---------- iOS-style building blocks (shared by every screen) ----------
+const APP = !!window.SELFCHAT_APP;
+
+class Sheet extends Modal {
+  open() {
+    this.modalEl.addClass('sc-modal');
+    this.containerEl.addClass('sc-modal-wrap');
+    this.modalEl.toggleClass('sc-night', isDark(this.look || { mode: 'plugin' }));
+    super.open();
+  }
+  // Slide away before actually closing.
+  close() {
+    if (this.leaving) return;
+    this.leaving = true;
+    this.containerEl.addClass('sc-closing');
+    setTimeout(() => super.close(), 210);
+  }
+}
+
+const uiButton = (parent, cls, icon, label, fn) => {
+  const b = parent.createEl('button', { cls, attr: { 'aria-label': label } });
+  if (icon) setIcon(b, icon);
+  b.onclick = fn;
+  return b;
+};
+
+// A full screen with a title, a back button and pages that slide in.
+class Page extends Sheet {
+  constructor(app) { super(app); this.pages = []; }
+  open() { this.modalEl.addClass('sc-page'); this.containerEl.addClass('sc-page-wrap'); super.open(); }
+  onOpen() { this.go(this.title, this.build.bind(this)); }
+  go(title, build) { this.pages.push({ title, build }); this.draw('sc-from-right'); }
+  back() { this.pages.pop(); if (this.pages.length) this.draw('sc-from-left'); else this.close(); }
+  draw(motion) {
+    const { title, build } = this.pages[this.pages.length - 1], el = this.contentEl;
+    const old = el.querySelector('.sc-scroll'), top = !motion && old ? old.scrollTop : 0;
+    el.empty();
+    el.addClass('sc-ui');
+    const bar = el.createDiv('sc-navbar');
+    uiButton(bar, 'sc-circle', 'chevron-left', 'Back', () => this.back());
+    bar.createDiv({ cls: 'sc-navtitle', text: title });
+    bar.createDiv('sc-navspace');
+    const body = el.createDiv('sc-scroll' + (motion ? ' ' + motion : ''));
+    build(body);
+    body.scrollTop = top;
+  }
+  redraw() { this.draw(''); }
+  onClose() { this.contentEl.empty(); }
+}
+
+const section = (parent, title) => { if (title) parent.createDiv({ cls: 'sc-section', text: title }); return parent.createDiv('sc-card-list'); };
+const note = (parent, text) => parent.createDiv({ cls: 'sc-footnote', text });
+function row(card, { icon, label, desc, onClick, chevron, value }) {
+  const r = card.createDiv('sc-r' + (onClick ? ' sc-tap' : ''));
+  if (icon) setIcon(r.createSpan('sc-r-icon'), icon);
+  const text = r.createDiv('sc-r-text');
+  text.createDiv({ cls: 'sc-r-label', text: label });
+  if (desc) text.createDiv({ cls: 'sc-r-desc', text: desc });
+  const end = r.createDiv('sc-r-end');
+  if (value !== undefined) end.createSpan({ cls: 'sc-value', text: value });
+  if (chevron) setIcon(end.createSpan('sc-go'), 'chevron-right');
+  if (onClick) r.onclick = onClick;
+  r.end = end;
+  return r;
+}
+function switchRow(card, opts, on, change) {
+  const r = row(card, opts);
+  const box = r.end.createEl('input', { cls: 'sc-switch', type: 'checkbox', attr: { 'aria-label': opts.label } });
+  box.checked = !!on;
+  box.onchange = () => change(box.checked);
+  return r;
+}
+function textRow(card, opts, value, change) {
+  const r = row(card, opts);
+  const input = r.end.createEl('input', { cls: 'sc-field', type: 'text', attr: { placeholder: opts.hint || '' } });
+  input.value = value || '';
+  input.oninput = () => change(input.value);
+  return r;
+}
+function selectRow(card, opts, options, value, change) {
+  const r = row(card, opts);
+  const sel = r.end.createEl('select', { cls: 'sc-value' });
+  for (const [k, v] of Object.entries(options)) sel.createEl('option', { text: v, attr: { value: k } });
+  sel.value = value;
+  sel.onchange = () => change(sel.value);
+  return r;
+}
+function colorRow(card, opts, value, change) {
+  const r = row(card, opts);
+  const input = r.end.createEl('input', { cls: 'sc-color', type: 'color', attr: { 'aria-label': opts.label } });
+  input.value = value;
+  input.onchange = () => change(input.value);
+  return r;
+}
+function sliderRow(card, opts, [min, max, step], value, change) {
+  const r = row(card, { ...opts, value: String(value) });
+  r.addClass('sc-r-slide');
+  const input = r.createEl('input', { cls: 'sc-slider', type: 'range', attr: { min, max, step, 'aria-label': opts.label } });
+  input.value = value;
+  input.oninput = () => { r.querySelector('.sc-value').textContent = input.value; change(+input.value); };
+  return r;
+}
+function buttonsRow(card, opts, buttons) {
+  const r = row(card, opts);
+  for (const [text, fn] of buttons) r.end.createEl('button', { cls: 'sc-mini', text }).onclick = fn;
+  return r;
+}
+function bigButton(parent, text, fn, cls = '') {
+  const b = parent.createEl('button', { cls: 'sc-big ' + cls, text });
+  b.onclick = fn;
+  return b;
+}
+
+// A floating card of actions, used for every pop-up menu.
+function actionCard(parent, items, close) {
+  const card = parent.createDiv('sc-pop');
+  for (const item of items) {
+    if (!item) { card.createDiv('sc-pop-line'); continue; }
+    const [title, icon, fn] = item;
+    const b = card.createEl('button', { cls: 'sc-pop-row' });
+    setIcon(b.createSpan('sc-pop-icon'), icon);
+    b.createSpan({ text: title });
+    b.onclick = (e) => { close(); fn(e); };
+  }
+  return card;
+}
+function popup(e, items) {
+  const veil = document.body.createDiv('sc-veil' + (isDark({ mode: 'plugin' }) ? ' sc-night' : ''));
+  let gone = false;
+  const close = () => {
+    if (gone) return;
+    gone = true;
+    if (drop) drop();
+    veil.addClass('sc-closing');
+    setTimeout(() => veil.remove(), 160);
+  };
+  const drop = window.selfChatLayer && window.selfChatLayer(close);
+  veil.onclick = (ev) => { if (ev.target === veil) close(); };
+  const card = actionCard(veil, items, close);
+  const x = e && e.clientX, y = e && e.clientY;
+  const w = card.offsetWidth, h = card.offsetHeight;
+  const left = Math.max(10, Math.min((x || innerWidth / 2) - w / 2, innerWidth - w - 10));
+  const below = (y || innerHeight / 2) + 14, fits = below + h < innerHeight - 10;
+  const topPos = fits ? below : Math.max(10, (y || innerHeight / 2) - h - 14);
+  card.style.left = left + 'px';
+  card.style.top = topPos + 'px';
+  card.style.transformOrigin = `${(x || innerWidth / 2) - left}px ${fits ? 0 : h}px`;
+}
+
+// ---------- times, dates, places and @names inside messages ----------
+const MONTH = '(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';
+const DAY = '(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)';
+const ENTITY = new RegExp([
+  '(?<url>https?://[^\\s<>"]*[^\\s<>"),.!?;:\\]])',
+  '(?<at>(?<![\\w@])@[\\w.]*\\w)',
+  '(?<place>📍[ \\t]*[^\\n.!?;📍]*[^\\n.!?;📍 \\t]|\\b\\d{1,5},? (?:[A-Z][\\w’\']* ){1,4}(?:Street|St|Road|Rd|Avenue|Ave|Lane|Mawatha|Drive|Boulevard)\\b\\.?)',
+  `(?<date>\\b(?:\\d{1,2}[/-]\\d{1,2}[/-]\\d{2,4}|\\d{1,2}(?:st|nd|rd|th)? ${MONTH}(?: \\d{4})?|${MONTH} \\d{1,2}(?:st|nd|rd|th)?(?:,? \\d{4})?|(?:next |this |last )?${DAY}|today|tomorrow|tonight|yesterday)\\b)`,
+  '(?<time>\\b(?:(?:[01]?\\d|2[0-3])[:.][0-5]\\d(?: ?[ap]\\.?m\\b\\.?)?|(?:1[0-2]|0?[1-9]) ?[ap]m\\b))'
+].join('|'), 'giu');
+function richText(el, text) {
+  let at = 0;
+  for (const m of text.matchAll(ENTITY)) {
+    const kind = Object.keys(m.groups).find(k => m.groups[k] !== undefined);
+    el.appendText(text.slice(at, m.index));
+    at = m.index + m[0].length;
+    const span = el.createSpan({ cls: 'sc-ent sc-ent-' + kind, text: m[0] });
+    span.onclick = (e) => {
+      e.stopPropagation();
+      const value = m[0].replace(/^📍\s*/u, '');
+      const items = [];
+      if (kind === 'url') items.push(['Open link', 'external-link', () => window.open(value)]);
+      if (kind === 'place') items.push(['Open in Maps', 'map-pin', () => window.open('https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(value))]);
+      items.push(['Copy', 'copy', () => navigator.clipboard.writeText(value)]);
+      popup(e, items);
+    };
+  }
+  el.appendText(text.slice(at));
+}
+
+// ---------- notes (the little bubble above a photo) ----------
+const ago = (time) => {
+  if (!time) return 'Just now';
+  const s = Math.max(1, Math.round((Date.now() - time) / 1000));
+  return s < 60 ? s + 's' : s < 3600 ? Math.floor(s / 60) + 'm' : s < 86400 ? Math.floor(s / 3600) + 'h' : Math.floor(s / 86400) + 'd';
+};
+function noteBubble(parent, n, cls = '') {
+  const b = parent.createDiv('sc-note ' + cls);
+  if (n.color) { b.addClass('sc-note-tinted'); b.style.setProperty('--sc-note', n.color); b.style.setProperty('--sc-note-text', textOn(n.color)); }
+  b.createDiv({ cls: 'sc-note-text', text: n.text });
+  if (n.song) b.createDiv({ cls: 'sc-note-extra', text: '♫ ' + n.song });
+  if (n.place) b.createDiv({ cls: 'sc-note-extra', text: '📍 ' + n.place });
+  return b;
+}
+// The screen for writing a new note.
+class NoteComposer extends Sheet {
+  constructor(app, person, save) { super(app); this.person = person; this.save = save; }
+  open() { this.modalEl.addClass('sc-page'); this.containerEl.addClass('sc-page-wrap'); super.open(); }
+  onOpen() {
+    const el = this.contentEl, extra = { song: '', place: '', audio: '', cover: '', color: '' };
+    el.addClass('sc-ui', 'sc-compose-note');
+    const top = el.createDiv('sc-navbar');
+    uiButton(top, 'sc-circle', 'x', 'Close', () => this.close());
+    top.createDiv({ cls: 'sc-navtitle', text: 'New note' });
+    top.createDiv('sc-navspace');
+    const stage = el.createDiv('sc-note-stage');
+    const holder = stage.createDiv('sc-note-holder');
+    const bubble = holder.createDiv('sc-note sc-note-edit');
+    const area = bubble.createEl('textarea', { attr: { rows: '1', maxlength: '60', placeholder: 'Share a thought…' } });
+    drawAvatar(holder, this.app, this.person.avatar, this.person.name, 'sc-avatar-note');
+    const tools = stage.createDiv('sc-note-tools');
+    const fields = stage.createDiv('sc-note-fields');
+    const picked = fields.createDiv('sc-note-picked');
+    const paintPick = () => {
+      picked.empty();
+      bubble.toggleClass('sc-note-tinted', !!extra.color);
+      bubble.style.setProperty('--sc-note', extra.color || '');
+      bubble.style.setProperty('--sc-note-text', extra.color ? textOn(extra.color) : '');
+      if (!extra.song) return;
+      if (extra.cover) picked.createEl('img', { attr: { src: mediaUrl(this.app, extra.cover) } });
+      picked.createSpan({ text: '♫ ' + extra.song });
+      uiButton(picked, 'sc-note-drop', 'x', 'Remove song', () => { Object.assign(extra, { song: '', audio: '', cover: '', color: '' }); paintPick(); });
+    };
+    const use = (song) => { Object.assign(extra, song); paintPick(); };
+    uiButton(tools, 'sc-note-tool sc-tool-song', 'music', 'Add a song', (e) => popup(e, [
+      ['From my phone', 'upload', () => pickAudio(this.app, use)],
+      ['Search songs online', 'search', () => new SongSearch(this.app, use).open()],
+      ['Paste an audio link', 'globe', () => new AskModal(this.app, 'Link to an audio file', '', url => {
+        if (/^https?:\/\//i.test(url)) use({ song: decodeURIComponent(url.split('?')[0].split('/').pop() || 'Audio'), audio: url, cover: '', color: '' });
+        else new Notice('That link needs to start with http.');
+      }).open()]
+    ]));
+    uiButton(tools, 'sc-note-tool sc-tool-place', 'map-pin', 'Place', () => {
+      let input = fields.querySelector('.sc-f-place');
+      if (!input) {
+        input = fields.createEl('input', { cls: 'sc-field sc-f-place', type: 'text', attr: { placeholder: 'Place', maxlength: '40' } });
+        input.oninput = () => { extra.place = input.value; };
+      }
+      input.focus();
+    });
+    const bottom = el.createDiv('sc-note-bottom');
+    bottom.createSpan({ text: 'Only on this device' });
+    const share = bigButton(bottom, 'Share', () => {
+      const text = area.value.trim();
+      if (!text) return;
+      this.save({ ...extra, text, place: extra.place.trim(), time: Date.now() });
+      this.close();
+    }, 'sc-share');
+    share.disabled = true;
+    area.oninput = () => { share.disabled = !area.value.trim(); };
+    setTimeout(() => area.focus(), 250);
+  }
+  onClose() { this.contentEl.empty(); }
+}
+// Looking at your note: replace it or delete it.
+class NoteSheet extends Sheet {
+  constructor(app, person, n, { create, remove }) { super(app); Object.assign(this, { person, n, create, remove }); }
+  onOpen() {
+    this.modalEl.addClass('sc-bottomsheet'); this.containerEl.addClass('sc-bottom-wrap');
+    const el = this.contentEl, n = this.n;
+    el.addClass('sc-ui');
+    el.createDiv('sc-grab');
+    drawAvatar(el, this.app, this.person.avatar, this.person.name, 'sc-avatar-sheet');
+    el.createDiv({ cls: 'sc-note-big', text: n.text });
+    const extra = [n.song && '♫ ' + n.song, n.place && '📍 ' + n.place].filter(Boolean).join('  ');
+    if (extra) el.createDiv({ cls: 'sc-note-meta', text: extra });
+    if (n.audio) this.stopSong = notePlayer(el, this.app, n);
+    el.createDiv({ cls: 'sc-note-meta', text: `${this.person.name} · ${ago(n.time)}` });
+    el.createDiv('sc-divider');
+    bigButton(el, 'Leave a new note', () => { this.close(); this.create(); }, 'sc-primary');
+    bigButton(el, 'Delete note', () => { this.close(); this.remove(); }, 'sc-textonly');
+  }
+  onClose() { if (this.stopSong) this.stopSong(); this.contentEl.empty(); }
+}
+// Replying to someone's note.
+class NoteReply extends Sheet {
+  constructor(app, person, n, { send, edit }) { super(app); Object.assign(this, { person, n, send, edit }); }
+  onOpen() {
+    this.modalEl.addClass('sc-bottomsheet'); this.containerEl.addClass('sc-bottom-wrap');
+    const el = this.contentEl, n = this.n;
+    el.addClass('sc-ui');
+    el.createDiv('sc-grab');
+    const head = el.createDiv('sc-reply-head');
+    head.createEl('b', { text: this.person.name });
+    head.appendText(' · ' + ago(n.time));
+    uiButton(head, 'sc-reply-edit', 'pencil', 'Edit note', () => { this.close(); this.edit(); });
+    const line = el.createDiv('sc-reply-row');
+    drawAvatar(line, this.app, this.person.avatar, this.person.name, 'sc-avatar-reply');
+    noteBubble(line, n, 'sc-note-side');
+    if (n.audio) this.stopSong = notePlayer(el, this.app, n);
+    const bottom = el.createDiv('sc-reply-bottom');
+    const box = bottom.createDiv('sc-reply-box');
+    const input = box.createEl('input', { type: 'text', attr: { placeholder: `Reply to ${this.person.name}…` } });
+    let sent = false;
+    const send = (text) => {
+      if (sent || !text.trim()) return;
+      sent = true;
+      this.close();
+      this.send(text.trim());
+    };
+    const quick = box.createDiv('sc-quick');
+    for (const emoji of ['🫶', '😈', '😶']) quick.createEl('button', { text: emoji }).onclick = () => send(emoji);
+    input.oninput = () => box.toggleClass('sc-typing', !!input.value);
+    input.onkeydown = (e) => { if (e.key === 'Enter' && !e.isComposing) send(input.value); };
+    uiButton(box, 'sc-reply-send', 'arrow-up', 'Send', () => send(input.value));
+    uiButton(bottom, 'sc-heart', 'heart', 'Send a heart', () => send('❤️'));
+  }
+  onClose() { if (this.stopSong) this.stopSong(); this.contentEl.empty(); }
+}
+const noteOf = (c) => c.status ? { text: c.status, time: c.noteTime, song: c.noteSong, place: c.notePlace, audio: c.noteAudio, cover: c.noteCover, color: c.noteColor } : null;
+const setNote = (c, n) => {
+  c.status = n ? n.text : ''; c.noteTime = n ? n.time : 0;
+  for (const [key, field] of [['song', 'noteSong'], ['place', 'notePlace'], ['audio', 'noteAudio'], ['cover', 'noteCover'], ['color', 'noteColor']]) c[field] = (n && n[key]) || '';
+};
+const mediaUrl = (app, path) => {
+  if (!path || /^https?:/i.test(path)) return path || '';
+  const f = app.vault.getAbstractFileByPath(path);
+  return f ? app.vault.getResourcePath(f) : '';
+};
+function notePlayer(el, app, n) {
+  const audio = new Audio(mediaUrl(app, n.audio));
+  const b = el.createEl('button', { cls: 'sc-note-play' });
+  if (n.cover) b.createEl('img', { attr: { src: mediaUrl(app, n.cover) } });
+  const icon = b.createSpan(), label = b.createSpan({ text: n.song || 'Play' });
+  const paint = () => setIcon(icon, audio.paused ? 'play' : 'pause');
+  paint();
+  audio.onplay = audio.onpause = paint;
+  b.onclick = () => { if (audio.paused) audio.play().catch(() => new Notice("Couldn't play that audio.")); else audio.pause(); };
+  return () => audio.pause();
+}
+async function saveMedia(app, name, buffer) {
+  const path = normalizePath(await app.fileManager.getAvailablePathForAttachment(name, ''));
+  await app.vault.createBinary(path, buffer);
+  return path;
+}
+function pickAudio(app, done) {
+  const input = document.body.createEl('input', { type: 'file', attr: { accept: 'audio/*' } });
+  input.style.display = 'none';
+  input.onchange = async () => {
+    const file = input.files[0];
+    input.remove();
+    if (!file) return;
+    try {
+      const buffer = await file.arrayBuffer(), info = await songInfo(file.name, buffer, PLUGIN.settings.online);
+      const audio = await saveMedia(app, file.name, buffer);
+      let cover = '', color = '';
+      if (info.art) { cover = await saveMedia(app, `cover-${Date.now()}.jpg`, info.art); color = await pickColour(info.art); }
+      done({ song: info.title, audio, cover, color });
+    } catch (e) { new Notice("Couldn't add that song: " + e.message); }
+  };
+  input.click();
+}
+// Searches Apple's public song directory; it gives a 30 second preview and the cover.
+class SongSearch extends Page {
+  constructor(app, done) { super(app); this.done = done; this.title = 'Search songs'; }
+  build(el) {
+    if (!PLUGIN.settings.online) return note(el, 'Online lookups are off. Turn them on in Settings.');
+    const search = el.createEl('input', { cls: 'sc-field sc-wide', type: 'search', attr: { placeholder: 'Song or artist, then press search' } });
+    const card = section(el);
+    note(el, 'Online songs play as 30 second previews.');
+    search.onkeydown = async (e) => {
+      if (e.key !== 'Enter' || !search.value.trim()) return;
+      card.empty();
+      row(card, { label: 'Searching…' });
+      try {
+        const j = await getJson('https://itunes.apple.com/search?media=music&limit=20&term=' + encodeURIComponent(search.value.trim()));
+        card.empty();
+        if (!j.results.length) row(card, { label: 'Nothing found' });
+        for (const t of j.results) {
+          const r = row(card, { label: t.trackName, desc: t.artistName, onClick: async () => {
+            const cover = t.artworkUrl100.replace('100x100', '300x300');
+            let color = '';
+            try { color = await pickColour((await requestUrl({ url: cover })).arrayBuffer); } catch (err) { /* plain bubble */ }
+            this.close();
+            this.done({ song: `${t.trackName} · ${t.artistName}`, audio: t.previewUrl, cover, color });
+          } });
+          r.prepend(createImg(t.artworkUrl60));
+        }
+      } catch (err) { card.empty(); row(card, { label: "Couldn't search. Check your connection." }); }
+    };
+    setTimeout(() => search.focus(), 250);
+  }
+}
+const createImg = (src) => { const i = document.createElement('img'); i.src = src; i.className = 'sc-r-art'; return i; };
+
+class PluginSettingsModal extends Page {
+  constructor(plugin) { super(plugin.app); this.plugin = plugin; this.title = 'Settings'; this.pick = { theme: 'keep', font: 'keep', fresh: true }; this.chats = []; this.files = []; }
   async onOpen() {
-    const plugin = this.plugin, st = plugin.settings, el = this.contentEl, pick = this.pick;
-    const files = this.app.vault.getFiles().filter(f => f.extension === EXT), chats = [];
-    for (const file of files) {
-      try { const c = JSON.parse(await this.app.vault.cachedRead(file)); chats.push({ file, name: (c.names && c.names.them) || file.basename, data: c }); }
+    super.onOpen();
+    this.files = this.app.vault.getFiles().filter(f => f.extension === EXT);
+    for (const file of this.files) {
+      try { const c = JSON.parse(await this.app.vault.cachedRead(file)); this.chats.push({ file, name: (c.names && c.names.them) || file.basename, data: c }); }
       catch (e) { /* skip files that can't be read */ }
     }
-    el.empty();
-    this.titleEl.setText('Settings');
-    el.createEl('h4', { text: 'Display' });
-    new Setting(el).setName('Light or dark')
-      .addDropdown(d => d.addOptions({ obsidian: 'Same as phone', light: 'Light', dark: 'Dark' }).setValue(st.mode).onChange(async v => {
-        st.mode = v; await plugin.save();
-        await this.each(files, c => { c.theme = readTheme(c.theme); c.theme.mode = 'plugin'; });
+  }
+  build(el) {
+    const plugin = this.plugin, st = plugin.settings;
+    let card = section(el, 'General');
+    row(card, { icon: 'sun', label: 'Appearance', chevron: true, onClick: () => this.go('Appearance', b => this.appearance(b)) });
+    row(card, { icon: 'type', label: 'Fonts', chevron: true, onClick: () => this.go('Fonts', b => this.fonts(b)) });
+    row(card, { icon: 'layers', label: 'All chats', chevron: true, onClick: () => this.go('All chats', b => this.allChats(b)) });
+    row(card, { icon: 'sticker', label: 'GIFs and stickers', chevron: true, onClick: () => this.go('GIFs and stickers', b => {
+      textRow(section(b), { icon: 'smile', label: 'GIPHY key', hint: 'Paste key' }, st.giphyKey, async v => { st.giphyKey = v.trim(); await plugin.save(); });
+      note(b, 'A free key from developers.giphy.com turns on GIF and online sticker search.');
+    }) });
+    card = section(el, 'Privacy');
+    switchRow(card, { icon: 'globe', label: 'Online previews' }, st.online, async v => { st.online = v; await plugin.save(); plugin.refreshViews(); });
+    note(el, 'Sends links and song names to the sites that supply thumbnails, cover art and lyrics.');
+    card = section(el, 'Your data');
+    if (APP) {
+      row(card, { icon: 'download', label: 'Back up', chevron: true, onClick: () => window.appData.backup(st) });
+      row(card, { icon: 'upload', label: 'Restore or import', chevron: true, onClick: () => window.appData.restore(plugin, () => this.close()) });
+    } else row(card, { icon: 'download', label: 'Export everything', desc: 'To SelfChat-backup.zip in your vault', chevron: true, onClick: () => plugin.exportBackup() });
+    if (!APP) {
+      card = section(el, 'Screen');
+      switchRow(card, { icon: 'maximize', label: 'Full screen' }, st.full, async v => { st.full = v; await plugin.save(); plugin.refreshViews(); });
+      sliderRow(card, { icon: 'sliders-horizontal', label: 'Extra bottom space' }, [-60, 150, 2], st.lift, async v => { st.lift = v; plugin.refreshViews(); await plugin.save(); });
+    }
+  }
+  appearance(el) {
+    const plugin = this.plugin, st = plugin.settings, pal = st.palette;
+    el.createDiv({ cls: 'sc-section', text: 'Appearance' });
+    const pills = el.createDiv('sc-pills sc-modes');
+    for (const [mode, label, icon] of [['obsidian', 'System', 'sun-moon'], ['dark', 'Dark', 'moon'], ['light', 'Light', 'sun']]) {
+      const b = uiButton(pills, st.mode === mode ? 'sc-chosen' : '', icon, label, async () => {
+        st.mode = mode; await plugin.save();
+        await this.each(this.files, c => { c.theme = readTheme(c.theme); c.theme.mode = 'plugin'; });
         plugin.refreshViews();
-      }));
-
-    el.createEl('h4', { text: 'Colour theme' });
-    const pal = st.palette;
-    let preview = null;
+        this.modalEl.toggleClass('sc-night', isDark({ mode: 'plugin' }));
+        this.redraw();
+      });
+      b.createSpan({ text: label });
+    }
+    const card = section(el, 'Colour theme');
+    const preview = el.createDiv('sc-pals');
     const paint = () => {
       preview.empty();
       for (const dark of [false, true]) {
-        const p = makePalette(pal.seed, pal.variant, dark), card = preview.createDiv('sc-pal');
-        card.style.background = p.bg;
+        const p = makePalette(pal.seed, pal.variant, dark), box = preview.createDiv('sc-pal');
+        box.style.background = p.bg;
         for (const [bg, fg, text] of [[p.them, p.themText, 'hey'], [p.me, p.meText, 'hii']]) {
-          const b = card.createDiv({ cls: 'sc-pal-bubble', text });
+          const b = box.createDiv({ cls: 'sc-pal-bubble', text });
           b.style.background = bg; b.style.color = fg;
         }
-        const dots = card.createDiv('sc-pal-dots');
-        for (const c of [p.accent, p.chrome, p.line]) dots.createDiv().style.background = c;
       }
     };
     const apply = async () => { paint(); await plugin.save(); plugin.refreshViews(); };
-    new Setting(el).setName('Use my colour').setDesc('Colours the whole app. Turn off to get each chat’s own colours back.')
-      .addToggle(t => t.setValue(pal.on).onChange(v => { pal.on = v; apply(); }));
-    new Setting(el).setName('Pick a colour').addColorPicker(p => p.setValue(pal.seed).onChange(v => { pal.seed = v; pal.on = true; apply(); }));
-    new Setting(el).setName('Palette style').addDropdown(d => d.addOptions(VARIANTS).setValue(pal.variant).onChange(v => { pal.variant = v; apply(); }));
-    preview = el.createDiv('sc-pals');
+    switchRow(card, { icon: 'palette', label: 'Use my colour' }, pal.on, v => { pal.on = v; apply(); });
+    colorRow(card, { icon: 'circle', label: 'Pick a colour' }, pal.seed, v => { pal.seed = v; pal.on = true; apply(); this.redraw(); });
+    selectRow(card, { icon: 'layers', label: 'Palette style' }, VARIANTS, pal.variant, v => { pal.variant = v; apply(); });
     paint();
-
-    el.createEl('h4', { text: 'Change all chats at once' });
-    const themes = { keep: 'Keep as they are' };
+  }
+  fonts(el) {
+    const plugin = this.plugin, prefs = fontPrefs(plugin.settings);
+    const set = async (slot, value) => { prefs[slot] = value; plugin.settings.fonts = prefs; await plugin.save(); await applyFonts(plugin); this.redraw(); };
+    for (const [slot, title, sample] of [['regular', 'Regular text', 'The quick brown fox jumps over 123'], ['bold', 'Bold text', 'Names and titles look like this'], ['emoji', 'Emoji', '😀 🥺 ❤️ ✨ 🔥 🍓']]) {
+      const f = prefs[slot], card = section(el, title);
+      const shown = card.createDiv({ cls: 'sc-font-preview sc-slot-' + slot, text: sample });
+      shown.style.fontFamily = slot === 'bold' ? 'var(--sc-bold-font)' : 'var(--sc-app-font)';
+      const kinds = slot === 'emoji' ? { phone: 'Phone emoji', google: 'Google Fonts', file: 'Font file' } : { inter: 'Inter', phone: 'Phone font', google: 'Google Fonts', file: 'Font file' };
+      selectRow(card, { icon: slot === 'emoji' ? 'smile' : 'type', label: 'Source' }, kinds, f.kind, v => set(slot, { kind: v, value: v === 'google' && slot === 'emoji' ? 'Noto Color Emoji' : '' }));
+      if (f.kind === 'google') {
+        const r = textRow(card, { icon: 'globe', label: 'Name', hint: slot === 'emoji' ? 'Noto Color Emoji' : 'e.g. Poppins' }, f.value, () => {});
+        const input = r.end.querySelector('input');
+        input.onchange = () => set(slot, { kind: 'google', value: input.value.trim() });
+      }
+      if (f.kind === 'file') buttonsRow(card, { icon: 'files', label: 'File', desc: f.value ? f.value.split('/').pop() : '.ttf, .otf or .woff' }, [['Choose', () => {
+        const input = document.body.createEl('input', { type: 'file', attr: { accept: '.ttf,.otf,.woff,.woff2' } });
+        input.style.display = 'none';
+        input.onchange = async () => {
+          const file = input.files[0];
+          input.remove();
+          if (file) await set(slot, { kind: 'file', value: await saveMedia(this.app, file.name, await file.arrayBuffer()) });
+        };
+        input.click();
+      }]]);
+    }
+    note(el, 'Names are typed as they appear on fonts.google.com. Google fonts need the internet the first time.');
+  }
+  allChats(el) {
+    const plugin = this.plugin, st = plugin.settings, pick = this.pick, files = this.files, chats = this.chats;
+    const themes = { keep: 'Keep' };
     for (const [key, t] of Object.entries(THEMES)) themes[key] = t.name;
-    chats.forEach((c, i) => { themes['chat:' + i] = `Copy from ${c.name}`; });
-    new Setting(el).setName('Theme and bubbles').addDropdown(d => d.addOptions(themes).setValue(pick.theme).onChange(v => { pick.theme = v; }));
-    new Setting(el).setName('Font').addDropdown(d => d.addOptions({ keep: 'Keep as they are', ...FONT_NAMES }).setValue(pick.font).onChange(v => { pick.font = v; }));
-    new Setting(el).setName('Use for new chats too').addToggle(t => t.setValue(pick.fresh).onChange(v => { pick.fresh = v; }));
-    new Setting(el).addButton(b => b.setButtonText(`Apply to all ${files.length} chats`).setCta().onClick(() => {
+    chats.forEach((c, i) => { themes['chat:' + i] = `Copy ${c.name}`; });
+    const card = section(el, 'Change every chat');
+    selectRow(card, { icon: 'palette', label: 'Theme' }, themes, pick.theme, v => { pick.theme = v; });
+    selectRow(card, { icon: 'type', label: 'Font' }, { keep: 'Keep', ...FONT_NAMES }, pick.font, v => { pick.font = v; });
+    switchRow(card, { icon: 'plus', label: 'New chats too' }, pick.fresh, v => { pick.fresh = v; });
+    bigButton(el, `Apply to all ${files.length} chats`, () => {
       if (pick.theme === 'keep' && pick.font === 'keep') return new Notice('Pick a theme or a font first.');
       new ConfirmModal(this.app, "Change every chat's look? This can't be undone.", async () => {
         const source = pick.theme.startsWith('chat:') ? chats[+pick.theme.slice(5)].data : null;
@@ -682,19 +1139,7 @@ class PluginSettingsModal extends Modal {
         }
         new Notice('All chats updated.');
       }, 'Apply').open();
-    }));
-
-    el.createEl('h4', { text: 'Online' });
-    new Setting(el).setName('Previews and lyrics').setDesc('Sends links and song names to the sites that supply them')
-      .addToggle(t => t.setValue(st.online).onChange(async v => { st.online = v; await plugin.save(); plugin.refreshViews(); }));
-    new Setting(el).setName('GIPHY key').setDesc('For GIFs and online stickers')
-      .addText(t => t.setValue(st.giphyKey).onChange(async v => { st.giphyKey = v.trim(); await plugin.save(); }));
-
-    el.createEl('h4', { text: 'Your data' });
-    new Setting(el).setName('Back up').setDesc('Saves every chat and its media to one file')
-      .addButton(b => b.setButtonText('Back up').onClick(() => window.appData.backup(st)));
-    new Setting(el).setName('Restore or import').setDesc('From an app backup or the plugin export')
-      .addButton(b => b.setButtonText('Choose file').onClick(() => window.appData.restore(plugin, () => { this.close(); })));
+    }, 'sc-primary');
   }
   async each(files, change) {
     for (const file of files) await this.app.vault.process(file, data => {
@@ -702,18 +1147,6 @@ class PluginSettingsModal extends Modal {
       catch (e) { return data; }
     });
   }
-  onClose() { this.contentEl.empty(); }
-}
-
-class AskModal extends Modal {
-  constructor(app, title, value, done) { super(app); this.heading = title; this.value = value; this.done = done; }
-  onOpen() {
-    this.titleEl.setText(this.heading);
-    let value = this.value;
-    new Setting(this.contentEl).addText(t => t.setValue(value).onChange(v => { value = v; }));
-    new Setting(this.contentEl).addButton(b => b.setButtonText('Save').setCta().onClick(() => { this.close(); this.done(value.trim()); }));
-  }
-  onClose() { this.contentEl.empty(); }
 }
 
 const when = (time) => {
@@ -751,7 +1184,7 @@ class HomeView extends ItemView {
       setIcon(b, icon);
       b.onclick = fn;
     };
-    button('sc-pill sc-settings', 'sliders-horizontal', 'Settings', () => new PluginSettingsModal(this.plugin).open());
+    button('sc-pill sc-settings', 'more-horizontal', 'Plugin settings', () => new PluginSettingsModal(this.plugin).open());
     button('sc-pill sc-compose', 'square-pen', 'New chat', () => new AskModal(this.app, 'Who is this chat with?', '', name => this.plugin.newChat(name, this.leaf)).open());
     edit.onclick = () => { this.editing = !this.editing; edit.setText(this.editing ? 'Done' : 'Edit'); root.toggleClass('sc-editing', this.editing); };
     root.createDiv({ cls: 'sc-heading', text: 'Messages' });
@@ -775,6 +1208,7 @@ class HomeView extends ItemView {
     const dark = isDark({ mode: 'plugin' });
     this.contentEl.toggleClass('sc-dark', dark);
     paintChrome(this.contentEl, paletteOf(dark));
+    this.contentEl.addClass('sc-enter');
     setScreen(this, this.active && this.plugin.settings.full);
     if (this.marker) fitFull(this);
   }
@@ -856,55 +1290,6 @@ class HomeView extends ItemView {
   }
 }
 
-class ConfirmModal extends Modal {
-  constructor(app, text, done, label = 'Delete') { super(app); this.text = text; this.done = done; this.label = label; }
-  onOpen() {
-    this.titleEl.setText(this.text);
-    new Setting(this.contentEl)
-      .addButton(b => b.setButtonText('Cancel').onClick(() => this.close()))
-      .addButton(b => b.setButtonText(this.label).setWarning().onClick(() => { this.close(); this.done(); }));
-  }
-  onClose() { this.contentEl.empty(); }
-}
-
-class GalleryModal extends Modal {
-  constructor(view) { super(view.app); this.view = view; this.tab = 'Media'; }
-  onOpen() {
-    const el = this.contentEl, view = this.view;
-    el.empty();
-    this.titleEl.setText('Shared in this chat');
-    const tabs = el.createDiv('sc-tabs');
-    for (const name of ['Media', 'Links', 'Audio', 'Files'])
-      tabs.createEl('button', { text: name, cls: name === this.tab ? 'mod-cta' : '' }).onclick = () => { this.tab = name; this.onOpen(); };
-    const list = el.createDiv('sc-gallery sc-gallery-' + this.tab.toLowerCase());
-    const messages = view.chat.messages.slice().reverse();
-    const group = (m) => {
-      if (!m.file) return null;
-      const kind = m.voice || m.song ? 'audio' : kindOf(m.file.split('.').pop());
-      return kind === 'audio' ? 'Audio' : kind === 'file' ? 'Files' : 'Media';
-    };
-    if (this.tab === 'Links') {
-      for (const m of messages) {
-        const link = !m.file && findUrl(m.text);
-        if (link) list.createDiv({ cls: 'sc-entry-row', text: (m.preview && m.preview.title) || link }).onclick = () => window.open(link);
-      }
-    } else {
-      for (const m of messages.filter(m => group(m) === this.tab)) {
-        const src = view.url(m.file);
-        let item;
-        if (this.tab === 'Media' && src) {
-          item = list.createDiv('sc-thumb');
-          if (kindOf(m.file.split('.').pop()) === 'video') item.createEl('video', { attr: { src: src + '#t=0.1', muted: '', preload: 'metadata' } });
-          else item.createEl('img', { attr: { src } });
-        } else item = list.createDiv({ cls: 'sc-entry-row', text: (m.song && m.song.title) || (m.book && m.book.title) || m.file.split('/').pop() });
-        item.onclick = () => { this.close(); if (this.tab === 'Audio') view.toggle(m, view.url(m.file)); else view.openViewer(m); };
-      }
-    }
-    if (!list.childElementCount) list.createDiv({ cls: 'sc-empty', text: 'Nothing here yet' });
-  }
-  onClose() { this.contentEl.empty(); }
-}
-
 class ChatView extends TextFileView {
   constructor(leaf, plugin) {
     super(leaf);
@@ -968,7 +1353,7 @@ class ChatView extends TextFileView {
       if (stick) this.ui.list.scrollTop = this.ui.list.scrollHeight;
       return;
     }
-    return; // the browser handles the keyboard; nothing to dodge in the app
+    if (APP || !this.app.isMobile) return;
     const root = this.contentEl;
     const bottom = root.getBoundingClientRect().bottom;
     const nav = document.querySelector('.mobile-navbar');
@@ -1060,11 +1445,13 @@ class ChatView extends TextFileView {
       b.onclick = fn;
     };
     button('sc-back', 'chevron-left', 'All chats', () => this.goHome());
+    button('sc-gear', 'sliders-horizontal', 'Appearance', () => new StyleModal(this).open());
     button('sc-menu', 'more-vertical', 'Chat menu', (e) => {
       const menu = new Menu();
-      menu.addItem(i => i.setTitle('Chat details').setIcon('user').onClick(() => new SettingsModal(this).open()));
-      menu.addItem(i => i.setTitle('Appearance').setIcon('sliders-horizontal').onClick(() => new StyleModal(this).open()));
       menu.addItem(i => i.setTitle('Media, links and audio').setIcon('images').onClick(() => new GalleryModal(this).open()));
+      const full = this.plugin.settings.full;
+      menu.addItem(i => i.setTitle(full ? 'Exit full screen' : 'Full screen').setIcon(full ? 'minimize' : 'maximize')
+        .onClick(async () => { this.plugin.settings.full = !full; this.applyScreen(); await this.plugin.save(); }));
       menu.showAtMouseEvent(e);
     });
     drawAvatar(head, this.app, c.avatar, c.names.them).onclick = () => new AvatarModal(this).open();
@@ -1216,7 +1603,7 @@ class ChatView extends TextFileView {
       item('Copy', 'copy', () => navigator.clipboard.writeText(m.text));
       if (m.preview) item('Refresh preview', 'refresh-cw', () => { this.tried.delete(m.preview.url); delete m.preview; this.commit(false); });
     } else {
-      item('Save to phone', 'download', () => this.openFile(m.file));
+      item(APP ? 'Save to phone' : 'Open in Obsidian', APP ? 'download' : 'external-link', () => this.openFile(m.file));
       if (kindOf(m.file.split('.').pop()) === 'image' && !this.plugin.settings.stickers.includes(m.file))
         item('Add to my stickers', 'sticker', async () => { this.plugin.settings.stickers.push(m.file); await this.plugin.save(); new Notice('Added to your stickers.'); });
       if (kindOf(m.file.split('.').pop()) === 'audio' || m.voice || m.song) {
@@ -1532,7 +1919,7 @@ class ChatView extends TextFileView {
     const name = m.file.split('/').pop(), ext = name.split('.').pop().toLowerCase(), kind = kindOf(ext), src = this.url(m.file);
     const button = this.viewerBar(`${v.index + 1} of ${v.items.length}`);
     button('layout-grid', 'All media', () => this.showGrid());
-    button('download', 'Save to phone', () => { this.closeViewer(); this.openFile(m.file); });
+    button(APP ? 'download' : 'external-link', APP ? 'Save to phone' : 'Open in Obsidian', () => { this.closeViewer(); this.openFile(m.file); });
     const stage = v.el.createDiv('sc-stage');
     const step = (by) => {
       const next = v.index + by;
@@ -1583,7 +1970,7 @@ class ChatView extends TextFileView {
       };
       more.onclick = draw;
       await draw();
-    } catch (e) { if (live()) stage.createDiv({ text: "Couldn't show this PDF here. Try saving it to your phone." }); }
+    } catch (e) { if (live()) stage.createDiv({ text: "Couldn't show this PDF here. Try opening it outside the chat." }); }
   }
 
   async showEpub(stage, m, run) {
@@ -1709,7 +2096,7 @@ class ChatView extends TextFileView {
       else if (input.value.trim() || this.staged.length) { this.send(); refocus(); }
       else this.startRecording();
     };
-    plus.onclick = () => this.pickFiles('image/*,video/*,audio/*,*/*', true, (files) => this.stage(files));
+    plus.onclick = () => this.attachMenu();
   }
 
   paintComposer() {
@@ -1862,7 +2249,7 @@ class ChatView extends TextFileView {
   }
 }
 
-class EditModal extends Modal {
+class EditModal extends Sheet {
   constructor(view, message) { super(view.app); this.view = view; this.message = message; }
   onOpen() {
     this.titleEl.setText('Edit message');
@@ -1876,97 +2263,145 @@ class EditModal extends Modal {
   onClose() { this.contentEl.empty(); }
 }
 
-class SettingsModal extends Modal {
-  constructor(view) { super(view.app); this.view = view; }
-  onOpen() {
-    const view = this.view, chat = view.chat, plugin = view.plugin, el = this.contentEl;
-    el.empty();
-    this.titleEl.setText('Chat details');
-    const save = () => view.commit(false);
-    const th = chat.theme, mode = isDark(th) ? 'dark' : 'light';
-    const file = (name, current, accept, set) => new Setting(el).setName(name).setDesc(current ? 'Added' : 'None')
-      .addButton(b => b.setButtonText('Choose').onClick(() => view.choose(accept, path => { set(path); save(); this.onOpen(); })))
-      .addButton(b => b.setButtonText('Remove').onClick(() => { set(''); save(); this.onOpen(); }));
-
-    el.createEl('h4', { text: 'People' });
-    for (const [key, label] of [['them', 'Their name'], ['me', 'Your name']])
-      new Setting(el).setName(label).addText(t => t.setValue(chat.names[key]).onChange(v => { chat.names[key] = v || key; save(); }));
-    file('Their photo', chat.avatar, 'image/*', p => { chat.avatar = p; });
-    file('Your photo', chat.myAvatar, 'image/*', p => { chat.myAvatar = p; });
-    new Setting(el).setName('Status').addText(t => t.setValue(chat.status).onChange(v => { chat.status = v; save(); }));
-    new Setting(el).setName('Pin to top').addToggle(t => t.setValue(chat.pinned).onChange(v => { chat.pinned = v; save(); }));
-
-    el.createEl('h4', { text: 'Background' });
-    new Setting(el).setName('Light or dark').addDropdown(d => d
-      .addOptions({ plugin: 'Same as the app', light: 'Light', dark: 'Dark' }).setValue(th.mode === 'obsidian' ? 'plugin' : th.mode)
-      .onChange(v => { th.mode = v; save(); this.onOpen(); }));
-    new Setting(el).setName('Colour').setDesc(`For ${mode} mode`)
-      .addColorPicker(p => p.setValue(th.palettes[mode].bg).onChange(v => { th.palettes[mode].bg = v; save(); }));
-    file('Wallpaper', th.bgImage, 'image/*', p => { th.bgImage = p; });
-
-    el.createEl('h4', { text: 'Sounds' });
-    file('Sending', chat.sounds.send, 'audio/*', p => { chat.sounds.send = p; });
-    file('Receiving', chat.sounds.receive, 'audio/*', p => { chat.sounds.receive = p; });
+// The sample bubbles at the top of a chat's settings, drawn with that chat's real look.
+function previewCard(el, view) {
+  const card = el.createDiv('sc-preview');
+  card.createDiv({ cls: 'sc-preview-label', text: 'Preview' });
+  const box = card.createDiv('sc-preview-chat');
+  const chat = view.chat;
+  for (const name of view.contentEl.style) if (name.startsWith('--sc-')) box.style.setProperty(name, view.contentEl.style.getPropertyValue(name));
+  const bg = view.url(chat.theme.bgImage);
+  if (bg) box.createDiv('sc-preview-wall').style.cssText = `background-image:url("${bg}");filter:blur(${chat.theme.blur || 0}px)`;
+  for (const [side, text] of [['them', 'So we beat on 👀'], ['me', 'boats against the current']]) {
+    const r = box.createDiv(`sc-preview-row sc-${side}`);
+    const b = r.createDiv({ cls: 'sc-bubble', text });
+    if (chat.style.tail && chat.style.shape !== 'grouped') addTail(b);
   }
-  onClose() { this.contentEl.empty(); }
+  return card;
 }
 
-class StyleModal extends Modal {
-  constructor(view) { super(view.app); this.view = view; }
-  onOpen() {
-    const view = this.view, chat = view.chat, st = chat.style, el = this.contentEl;
-    el.empty();
-    this.titleEl.setText('Appearance');
+class SettingsModal extends Page {
+  constructor(view) { super(view.app); this.view = view; this.title = 'Profile'; this.look = view.chat.theme; }
+  build(el) {
+    const view = this.view, chat = view.chat, th = chat.theme, mode = isDark(th) ? 'dark' : 'light';
     const save = () => view.commit(false);
+    const redo = () => { save(); this.redraw(); };
+    profileHeader(this, el);
+
+    let card = section(el, 'People');
+    for (const [key, label, icon] of [['them', 'Their name', 'user'], ['me', 'Your name', 'smile']])
+      textRow(card, { icon, label }, chat.names[key], v => { chat.names[key] = v || key; save(); });
+    for (const [key, label] of [['avatar', 'Their photo'], ['myAvatar', 'Your photo']])
+      buttonsRow(card, { icon: 'images', label }, [['Choose', () => view.choose('image/*', p => { chat[key] = p; redo(); })], ...(chat[key] ? [['Remove', () => { chat[key] = ''; redo(); }]] : [])]);
+    switchRow(card, { icon: 'pin', label: 'Pin to top' }, chat.pinned, v => { chat.pinned = v; save(); });
+
+    card = section(el, 'Background');
+    selectRow(card, { icon: 'sun', label: 'Light or dark' }, { plugin: APP ? 'Same as app' : 'Same as plugin', light: 'Light', dark: 'Dark' }, th.mode === 'obsidian' ? 'plugin' : th.mode, v => {
+      th.mode = v; redo(); this.modalEl.toggleClass('sc-night', isDark(th));
+    });
+    colorRow(card, { icon: 'circle', label: 'Colour' }, th.palettes[mode].bg, v => { th.palettes[mode].bg = v; redo(); });
+    buttonsRow(card, { icon: 'images', label: 'Wallpaper', desc: th.bgImage ? 'Added' : 'None' }, [
+      ['Choose', () => view.choose('image/*', p => { th.bgImage = p; redo(); })],
+      ...(th.bgImage ? [['Remove', () => { th.bgImage = ''; redo(); }]] : [])]);
+    if (th.bgImage) sliderRow(card, { icon: 'sliders-horizontal', label: 'Blur picture' }, [0, 24, 1], th.blur || 0, v => {
+      th.blur = v; save();
+      const wall = this.contentEl.querySelector('.sc-preview-wall');
+      if (wall) wall.style.filter = `blur(${v}px)`;
+    });
+
+    card = section(el, 'Sounds');
+    for (const [key, label] of [['send', 'Sending'], ['receive', 'Receiving']])
+      buttonsRow(card, { icon: 'volume-2', label, desc: chat.sounds[key] ? chat.sounds[key].split('/').pop() : 'None' }, [
+        ['Choose', () => view.choose('audio/*', p => { chat.sounds[key] = p; redo(); view.playSound(key === 'send' ? 'me' : 'them'); })],
+        ...(chat.sounds[key] ? [['Remove', () => { chat.sounds[key] = ''; redo(); }]] : [])]);
+  }
+}
+
+class StyleModal extends Page {
+  constructor(view) { super(view.app); this.view = view; this.title = 'Text & bubbles'; this.look = view.chat.theme; }
+  build(el) {
+    const view = this.view, chat = view.chat, st = chat.style;
     const mode = isDark(chat.theme) ? 'dark' : 'light', pal = chat.theme.palettes[mode];
-    el.createEl('h4', { text: 'Theme' });
+    let preview;
+    const save = () => {
+      view.commit(false);
+      const next = previewCard(el, view);
+      preview.replaceWith(next);
+      preview = next;
+    };
+    const redo = () => { view.commit(false); this.redraw(); };
+    preview = previewCard(el, view);
+    if (view.plugin.settings.palette.on) note(el, 'Your colour theme is on (in Settings), so it replaces these colours.');
+
+    el.createDiv({ cls: 'sc-section', text: 'Theme' });
     const grid = el.createDiv('sc-themes');
     for (const [key, theme] of Object.entries(THEMES)) {
       const b = grid.createEl('button', { cls: 'sc-swatch' + (st.preset === key ? ' sc-chosen' : '') });
-      const art = b.createDiv('sc-swatch-art');
+      const art = b.createDiv('sc-swatch-art' + (theme.flat ? ' sc-swatch-flat' : ''));
       art.style.backgroundColor = theme.bg || '#ffffff';
       if (theme.wall) { art.style.backgroundImage = theme.wall(); art.style.backgroundSize = key === 'pond' ? 'cover' : theme.size; }
-      for (const c of [theme.them || '#e9e9eb', theme.me || '#1f8fff']) art.createDiv('sc-swatch-bubble').style.background = c;
+      for (const c of [theme.them || '#e9e9eb', theme.me || '#1f8fff']) {
+        const line = art.createDiv('sc-swatch-line');
+        line.createSpan('sc-swatch-face');
+        line.createDiv('sc-swatch-bubble').style.background = theme.flat ? '#80848e' : c;
+      }
       b.createDiv({ text: theme.name });
-      b.onclick = () => { applyPreset(chat, key); save(); this.onOpen(); };
+      b.onclick = () => { applyPreset(chat, key); redo(); };
     }
-    el.createEl('h4', { text: 'Bubbles' });
-    if (view.plugin.settings.palette.on) el.createEl('p', { text: 'Your colour theme is on (home ••• button), so it replaces these colours.' });
-    new Setting(el).setName('Bubble style').addDropdown(d => d.addOptions({ imessage: 'iMessage (tail)', pill: 'Round pills', grouped: 'Stacked (Instagram style)' }).setValue(st.shape).onChange(v => { st.shape = v; save(); }));
-    new Setting(el).setName('Song style').addDropdown(d => d.addOptions({ card: 'Big cover card', row: 'Small row with play button' }).setValue(st.song).onChange(v => { st.song = v; save(); }));
-    new Setting(el).setName('Outline').addToggle(t => t.setValue(st.outline).onChange(v => { st.outline = v; save(); }));
-    new Setting(el).setName('Outline colour').addColorPicker(p => p.setValue(st.outlineColor).onChange(v => { st.outlineColor = v; save(); }));
-    new Setting(el).setName('Outline thickness').addSlider(s => s.setLimits(1, 6, 0.5).setValue(st.outlineWidth).setDynamicTooltip().onChange(v => { st.outlineWidth = v; save(); }));
-    el.createEl('h4', { text: 'Size and layout' });
-    new Setting(el).setName('Bubble and text size').addSlider(sl => sl.setLimits(12, 24, 1).setValue(st.size).setDynamicTooltip().onChange(v => { st.size = v; save(); }));
-    new Setting(el).setName('Space at the sides').addSlider(sl => sl.setLimits(6, 60, 2).setValue(st.side).setDynamicTooltip().onChange(v => { st.side = v; save(); }));
-    new Setting(el).setName('Photos beside messages').addToggle(t => t.setValue(st.avatars).onChange(v => { st.avatars = v; save(); }));
-    new Setting(el).setName('Read receipt').addToggle(t => t.setValue(st.receipts).onChange(v => { st.receipts = v; save(); }));
-    new Setting(el).setName('Bubble tail').addToggle(t => t.setValue(st.tail).onChange(v => { st.tail = v; save(); }));
-    new Setting(el).setName('Corner radius').addSlider(s => s.setLimits(0, 20, 1).setValue(st.radius).setDynamicTooltip().onChange(v => { st.radius = v; save(); }));
-    el.createEl('h4', { text: 'Colours' });
-    for (const [key, label] of [['me', 'Right bubble'], ['meText', 'Right bubble text'], ['them', 'Left bubble'], ['themText', 'Left bubble text']])
-      new Setting(el).setName(label).setDesc(`For ${mode} mode`).addColorPicker(p => p.setValue(pal[key]).onChange(v => { pal[key] = v; save(); }));
-    el.createEl('h4', { text: 'Text' });
-    new Setting(el).setName('Font').addDropdown(d => d
-      .addOptions({ system: 'Phone default', obsidian: 'Obsidian text font', serif: 'Serif', rounded: 'Rounded', mono: 'Monospace', casual: 'Casual', handwriting: 'Handwriting', custom: 'Installed font (type name)', file: 'My font file' })
-      .setValue(st.font).onChange(v => { st.font = v; save(); this.onOpen(); }));
-    if (st.font === 'custom')
-      new Setting(el).setName('Font name').addText(t => t.setValue(st.customFont).onChange(v => { st.customFont = v; save(); }));
-    if (st.font === 'file')
-      new Setting(el).setName('Font file').setDesc(st.fontFile || 'Choose a .ttf, .otf or .woff file')
-        .addButton(b => b.setButtonText('Choose').onClick(() => view.choose('.ttf,.otf,.woff,.woff2', path => { st.fontFile = path; save(); this.onOpen(); })));
-    new Setting(el).addButton(b => b.setButtonText('Reset to default').onClick(() => {
+
+    el.createDiv({ cls: 'sc-section', text: 'Select font' });
+    const tiles = el.createDiv('sc-fonts');
+    const names = { system: 'App font', obsidian: APP ? 'Text' : 'Obsidian', serif: 'Serif', rounded: 'Rounded', mono: 'Mono', casual: 'Casual', handwriting: 'Hand', custom: 'Installed', file: 'My file' };
+    for (const [key, name] of Object.entries(names)) {
+      const b = tiles.createEl('button', { cls: 'sc-font-tile' + (st.font === key ? ' sc-chosen' : '') });
+      const sample = b.createDiv({ cls: 'sc-font-sample', text: 'Aa' });
+      if (FONTS[key]) sample.style.fontFamily = FONTS[key];
+      b.createDiv({ text: name });
+      b.onclick = () => { st.font = key; redo(); };
+    }
+    if (st.font === 'custom') textRow(section(el), { icon: 'type', label: 'Font name', hint: 'Name' }, st.customFont, v => { st.customFont = v; save(); });
+    if (st.font === 'file') buttonsRow(section(el), { icon: 'type', label: 'Font file', desc: st.fontFile ? st.fontFile.split('/').pop() : '.ttf, .otf or .woff' },
+      [['Choose', () => view.choose('.ttf,.otf,.woff,.woff2', p => { st.fontFile = p; redo(); })]]);
+    note(el, '“App font” is the one chosen in Settings, Fonts.');
+
+    let card = section(el, 'Typography');
+    sliderRow(card, { icon: 'type', label: 'Size' }, [12, 24, 1], st.size, v => { st.size = v; save(); });
+    sliderRow(card, { icon: 'arrow-left-right', label: 'Space at the sides' }, [6, 60, 2], st.side, v => { st.side = v; save(); });
+
+    el.createDiv({ cls: 'sc-section', text: 'Bubble style' });
+    const shapes = el.createDiv('sc-choices');
+    for (const [key, name, desc] of [['imessage', 'iMessage', 'Bubbles with a tail'], ['sharp', 'Sharp tail', 'Lower, pointed tail'], ['pill', 'Pills', 'Fully round'], ['grouped', 'Stacked', 'Like Instagram']]) {
+      const b = shapes.createEl('button', { cls: 'sc-choice' + (st.shape === key ? ' sc-chosen' : '') });
+      b.createDiv({ cls: 'sc-choice-name', text: name });
+      b.createDiv({ cls: 'sc-choice-desc', text: desc });
+      b.onclick = () => { st.shape = key; redo(); };
+    }
+    card = section(el);
+    switchRow(card, { icon: 'message-square', label: 'Bubble tail' }, st.tail, v => { st.tail = v; save(); });
+    sliderRow(card, { icon: 'square', label: 'Corner radius' }, [0, 20, 1], st.radius, v => { st.radius = v; save(); });
+    switchRow(card, { icon: 'images', label: 'Photos beside messages' }, st.avatars, v => { st.avatars = v; save(); });
+    switchRow(card, { icon: 'circle', label: 'Read receipt' }, st.receipts, v => { st.receipts = v; save(); });
+    selectRow(card, { icon: 'music', label: 'Song style' }, { card: 'Big cover', row: 'Small row', glass: 'Glass widget', vinyl: 'Vinyl' }, st.song, v => { st.song = v; save(); });
+
+    card = section(el, 'Colours, ' + mode + ' mode');
+    for (const [key, label] of [['me', 'Your bubble'], ['meText', 'Your text'], ['them', 'Their bubble'], ['themText', 'Their text']])
+      colorRow(card, { icon: 'palette', label }, pal[key], v => { pal[key] = v; save(); });
+
+    card = section(el, 'Outline');
+    switchRow(card, { icon: 'square', label: 'Outline' }, st.outline, v => { st.outline = v; save(); });
+    colorRow(card, { icon: 'circle', label: 'Colour' }, st.outlineColor, v => { st.outlineColor = v; save(); });
+    sliderRow(card, { icon: 'sliders-horizontal', label: 'Thickness' }, [1, 6, 0.5], st.outlineWidth, v => { st.outlineWidth = v; save(); });
+
+    bigButton(el, 'Reset to default', () => {
       chat.style = defaults().style;
       const fresh = palettes();
       for (const m of ['light', 'dark']) chat.theme.palettes[m] = { ...fresh[m], bg: chat.theme.palettes[m].bg };
-      save(); this.onOpen();
-    }));
+      redo();
+    }, 'sc-textonly');
   }
-  onClose() { this.contentEl.empty(); }
 }
 
-class AvatarModal extends Modal {
+class AvatarModal extends Sheet {
   constructor(view) { super(view.app); this.view = view; }
   onOpen() {
     const view = this.view, chat = view.chat, el = this.contentEl;
@@ -1983,7 +2418,7 @@ class AvatarModal extends Modal {
   onClose() { this.contentEl.empty(); }
 }
 
-class SongModal extends Modal {
+class SongModal extends Sheet {
   constructor(view, message) { super(view.app); this.view = view; this.message = message; }
   onOpen() {
     const view = this.view, m = this.message, el = this.contentEl, draft = { ...m.song };
@@ -2003,6 +2438,1296 @@ class SongModal extends Modal {
   onClose() { this.contentEl.empty(); }
 }
 
+// ---------- extra themes (all artwork drawn here) ----------
+Object.assign(THEMES, {
+  insta: { name: 'Insta DMs', bg: '#f9d6e5', me: '#ee89b8', meText: '#ffffff', them: '#fdf1f5', themText: '#111111',
+    style: { shape: 'grouped', radius: 22, font: 'system', outline: false, avatars: false }, wall: () => svgUrl('<g fill="#f6c3d8" opacity=".7"><circle cx="40" cy="50" r="34"/><circle cx="150" cy="160" r="52"/></g>', 220, 250), size: '220px 250px' },
+  ticks: { name: 'Green Tick', bg: '#ece6df', me: '#dcf8c6', meText: '#111111', them: '#ffffff', themText: '#111111', stamp: true,
+    style: { radius: 11, font: 'system', outline: false, tail: true, receipts: false }, wall: () => 'none', size: 'auto' },
+  lemon: { name: 'Lemon Lime', bg: '#fffde0', me: '#ffffff', meText: '#111111', them: '#c4ee72', themText: '#111111', stamp: true,
+    style: { radius: 20, font: 'system', outline: false, tail: false, avatars: true, receipts: false }, wall: () => 'linear-gradient(#ffff38, #fffde0 24%, #ffffff)', size: 'cover' },
+  server: { name: 'Server', bg: '#313338', me: '#313338', meText: '#dbdee1', them: '#313338', themText: '#dbdee1', flat: true,
+    style: { radius: 4, font: 'system', outline: false, tail: false, avatars: false, receipts: false }, wall: () => 'none', size: 'auto' },
+  noir: { name: 'After Dark', bg: '#000000', me: '#ffffff', meText: '#000000', them: '#1c1c1e', themText: '#ffffff', stamp: true,
+    style: { radius: 18, font: 'system', outline: false, tail: false, avatars: true, receipts: false }, wall: () => 'none', size: 'auto' },
+  dreamy: { name: 'Dreamy Gradient', bg: '#fdf3d6', me: '#ffffff', meText: '#111111', them: '#ffffff', themText: '#111111',
+    style: { shape: 'pill', font: 'system', outline: false, tail: false }, wall: () => 'radial-gradient(at 80% 25%, #5b9bf8 0, transparent 38%), radial-gradient(at 5% 8%, #5b9bf8 0, transparent 34%), radial-gradient(at 15% 55%, #8dbbfa 0, transparent 30%), radial-gradient(at 80% 80%, #f3d488 0, transparent 45%), linear-gradient(#fdf6dc, #fbeec4)', size: 'cover' },
+  coach: { name: 'Lime Coach', bg: '#fbfcf9', me: '#0d2216', meText: '#ffffff', them: '#ffffff', themText: '#0d2216',
+    style: { radius: 24, font: 'system', outline: false, tail: true, receipts: false }, wall: () => 'none', size: 'auto' },
+  oldschool: { name: 'Old School', bg: '#dbe2ec', me: '#b7e46a', meText: '#111111', them: '#e8e8ea', themText: '#111111',
+    style: { radius: 18, font: 'system', outline: false, tail: true, receipts: false }, wall: () => 'none', size: 'auto' }
+});
+// ---------- fonts: Inter by default, or anything from Google Fonts or a file ----------
+const EMOJI_FALLBACK = '"Apple Color Emoji", "Noto Color Emoji", "Segoe UI Emoji"';
+const SYSTEM_SANS = '-apple-system, system-ui, Roboto, sans-serif';
+const fontPrefs = (s) => Object.assign({ regular: { kind: 'inter', value: '' }, bold: { kind: 'inter', value: '' }, emoji: { kind: 'phone', value: '' } }, s.fonts);
+const linkedFonts = new Set();
+function googleFont(name) {
+  if (linkedFonts.has(name)) return;
+  linkedFonts.add(name);
+  const family = encodeURIComponent(name).replace(/%20/g, '+');
+  const add = (url, fail) => {
+    const link = document.head.appendChild(document.createElement('link'));
+    link.rel = 'stylesheet'; link.href = url; link.crossOrigin = 'anonymous';
+    link.onerror = () => { link.remove(); fail(); };
+  };
+  // Some families only have one weight, so ask again without weights.
+  add(`https://fonts.googleapis.com/css2?family=${family}:wght@400;700&display=swap`,
+    () => add(`https://fonts.googleapis.com/css2?family=${family}&display=swap`,
+      () => { linkedFonts.delete(name); new Notice(`Couldn't get "${name}" from Google Fonts.`); }));
+}
+async function applyFonts(plugin) {
+  const prefs = fontPrefs(plugin.settings), names = {};
+  for (const slot of ['regular', 'bold', 'emoji']) {
+    const f = prefs[slot];
+    if (f.kind === 'inter') names[slot] = '"SC Inter"';
+    else if (f.kind === 'google' && f.value) { googleFont(f.value); names[slot] = `"${f.value.replace(/["\\;{}]/g, '')}"`; }
+    else if (f.kind === 'file' && f.value) {
+      const family = `sc-${slot}-${f.value.replace(/[^a-z0-9]/gi, '-')}`;
+      names[slot] = `"${family}"`;
+      if (!linkedFonts.has(family)) {
+        linkedFonts.add(family);
+        try {
+          const file = plugin.app.vault.getAbstractFileByPath(f.value);
+          const face = new FontFace(family, await plugin.app.vault.readBinary(file), { weight: '100 900' });
+          await face.load();
+          document.fonts.add(face);
+        } catch (e) { linkedFonts.delete(family); new Notice("That font file couldn't be loaded."); }
+      }
+    }
+  }
+  const emoji = names.emoji ? names.emoji + ', ' : '';
+  const set = (k, v) => document.body.style.setProperty(k, v);
+  set('--sc-app-font', `${names.regular ? names.regular + ', ' : ''}${emoji}${SYSTEM_SANS}, ${EMOJI_FALLBACK}`);
+  set('--sc-bold-font', `${names.bold ? names.bold + ', ' : ''}${emoji}${SYSTEM_SANS}, ${EMOJI_FALLBACK}`);
+}
+FONTS.system = 'var(--sc-app-font)';
+// ---------- the chat screen: frosted bars, photo stacks, replies, errors, voice ----------
+const SHARP_TAIL = 'M13 0C13 8 14 15.500 22 21.500C15.500 21.800 9.500 19.500 6 15L0 8Z';
+const isVisual = (m) => m && m.file && !m.voice && !m.song && !m.sticker && ['image', 'video'].includes(kindOf(m.file.split('.').pop()));
+const isNoteFile = (path) => /\.(md|markdown|txt)$/i.test(path);
+const clockOf = (t) => new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+const mmss = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const applyThemeBase = ChatView.prototype.applyTheme;
+const paintActionBase = ChatView.prototype.paintAction;
+const paintComposerBase = ChatView.prototype.paintComposer;
+const clearBase = ChatView.prototype.clear;
+
+Object.assign(ChatView.prototype, {
+  clear() {
+    this.replying = null;
+    if (this.sizer) { this.sizer.disconnect(); this.sizer = null; }
+    this.contentEl.removeClass('sc-replying');
+    clearBase.call(this);
+  },
+
+  render(scrollToEnd = true) {
+    const root = this.contentEl;
+    root.addClass('sc-root');
+    if (this.broken) {
+      root.empty(); this.ui = null;
+      root.createEl('p', { text: "This chat file isn't valid JSON, so it has been left untouched." });
+      return;
+    }
+    if (!this.ui) {
+      root.empty();
+      root.addClass('sc-enter');
+      const stage = root.createDiv('sc-chatstage');
+      const wall = stage.createDiv('sc-wall');
+      this.ui = { stage, wall, list: stage.createDiv('sc-list'), head: stage.createDiv('sc-head') };
+      const dock = this.ui.dock = stage.createDiv('sc-dock');
+      this.ui.quote = dock.createDiv('sc-replyview');
+      this.buildComposer(dock);
+      root.appendChild(this.ui.panel);
+      const size = () => {
+        if (!this.ui) return;
+        const stick = this.atEnd();
+        stage.style.setProperty('--sc-top', this.ui.head.offsetHeight + 'px');
+        stage.style.setProperty('--sc-bot', dock.offsetHeight + 'px');
+        if (stick) this.ui.list.scrollTop = this.ui.list.scrollHeight;
+      };
+      this.sizer = new ResizeObserver(size);
+      for (const el of [this.ui.head, dock, stage]) this.sizer.observe(el);
+      size();
+    }
+    this.applyTheme();
+    this.renderHead();
+    this.renderList(scrollToEnd);
+    this.paintComposer();
+    this.applyScreen();
+    if (scrollToEnd && this.marker) this.ui.list.scrollTop = this.ui.list.scrollHeight;
+  },
+
+  applyTheme() {
+    applyThemeBase.call(this);
+    const root = this.contentEl, st = this.chat.style, plain = !root.hasClass('sc-palette');
+    const theme = (plain && THEMES[st.preset]) || {};
+    root.toggleClass('sc-s-sharp', st.shape === 'sharp');
+    root.toggleClass('sc-stamped', !!theme.stamp);
+    root.toggleClass('sc-flat', !!theme.flat);
+  },
+
+  renderList(scrollToEnd) {
+    const list = this.ui.list, c = this.chat, oldTop = list.scrollTop, wall = this.ui.wall;
+    list.empty();
+    const bg = this.url(c.theme.bgImage);
+    const preset = THEMES[c.style.preset];
+    const pattern = !bg && !this.contentEl.hasClass('sc-palette') && preset && preset.wall;
+    const image = bg ? `url("${bg}")` : pattern ? pattern() : '';
+    wall.style.backgroundImage = image === 'none' ? '' : image;
+    wall.style.backgroundSize = pattern ? preset.size : 'cover';
+    const blur = bg ? c.theme.blur || 0 : 0;
+    wall.style.filter = blur ? `blur(${blur}px)` : '';
+    wall.style.inset = blur ? `-${blur * 2}px` : '0';
+    this.contentEl.toggleClass('sc-haswall', !!bg);
+
+    // Photos sent together are drawn as one block.
+    const blocks = [];
+    for (const m of c.messages) {
+      const last = blocks[blocks.length - 1];
+      if (m.group && isVisual(m) && last && last[0].group === m.group && last[0].side === m.side && isVisual(last[0])) last.push(m);
+      else blocks.push([m]);
+    }
+    const flat = this.contentEl.hasClass('sc-flat'), stamped = this.contentEl.hasClass('sc-stamped');
+    const replies = new Map();
+    for (const m of c.messages) if (m.replyTo) replies.set(m.replyTo, (replies.get(m.replyTo) || 0) + 1);
+    let last = 0, animate = false;
+    const lastMine = c.messages.map(x => x.side).lastIndexOf('me');
+    blocks.forEach((block, i) => {
+      const m = block[0], next = blocks[i + 1] && blocks[i + 1][0], prev = blocks[i - 1] && blocks[i - 1][0];
+      const gap = m.time - last > 60 * 60 * 1000;
+      if (gap) {
+        const t = list.createDiv('sc-time'), d = new Date(m.time);
+        const days = Math.round((new Date().setHours(0, 0, 0, 0) - new Date(m.time).setHours(0, 0, 0, 0)) / 864e5);
+        t.createEl('b', { text: days === 0 ? 'Today' : days === 1 ? 'Yesterday' : d.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' }) });
+        t.appendText(' at ' + clockOf(m.time));
+      }
+      last = block[block.length - 1].time;
+      const grouped = c.style.shape === 'grouped';
+      const first = !prev || prev.side !== m.side || gap;
+      const end = !next || next.side !== m.side || next.time - last > 60 * 60 * 1000 || emojiOnly(next.text || '');
+      const tail = !flat && !grouped && c.style.tail && end;
+      if (m.replyTo) this.renderQuote(list, m);
+      if (m.note) this.renderNoteQuote(list, m);
+      const row = list.createDiv(`sc-row sc-${m.side}` + (tail ? ' sc-tail' : '') + (first ? ' sc-first' : '') + (end ? ' sc-end' : ''));
+      if (block.some(x => this.fresh.has(x))) { row.addClass('sc-in'); animate = true; block.forEach(x => this.fresh.delete(x)); }
+      if (m.reaction) row.addClass('sc-reacted');
+      if (m.id) row.dataset.id = m.id;
+      this.renderMessage(row, m, tail, block);
+      if (stamped) {
+        const bubble = row.querySelector('.sc-stack > .sc-bubble');
+        const stamp = (bubble || row.querySelector('.sc-stack')).createSpan({ cls: 'sc-stamp', text: clockOf(last) });
+        if (m.side === 'me') stamp.appendText(' ✓✓');
+        const svg = bubble && bubble.querySelector('.sc-tail-shape');
+        if (svg) bubble.appendChild(svg);
+      }
+      const mine = m.side === 'me', face = mine ? c.myAvatar : c.avatar;
+      if (flat) {
+        const slot = row.createDiv('sc-slot');
+        if (first) {
+          drawAvatar(slot, this.app, face, c.names[m.side], 'sc-avatar-mini');
+          const who = row.querySelector('.sc-stack');
+          const head = createDivEl('sc-flathead');
+          head.createEl('b', { text: c.names[m.side] });
+          head.createSpan({ text: clockOf(m.time) });
+          who.prepend(head);
+        }
+        row.prepend(slot);
+      } else if (c.style.avatars) {
+        const side = row.createDiv('sc-who-col');
+        drawAvatar(side, this.app, face, c.names[m.side], 'sc-avatar-mini');
+        if (!stamped) side.createDiv({ text: clockOf(m.time) });
+        row.prepend(side);
+      } else if (grouped && !mine) {
+        const slot = row.createDiv('sc-slot');
+        if (end) drawAvatar(slot, this.app, c.avatar, c.names.them, 'sc-avatar-mini');
+        row.prepend(slot);
+      }
+      if (m.failed) {
+        row.addClass('sc-failed');
+        const bang = row.createEl('button', { cls: 'sc-bang', text: '!', attr: { 'aria-label': 'Not delivered' } });
+        bang.onclick = (e) => popup(e, [['Try again', 'refresh-cw', () => { delete m.failed; this.playSound(m.side); this.commit(false); }],
+          ['Delete', 'trash', () => { this.chat.messages = this.chat.messages.filter(x => x !== m); this.commit(false); }]]);
+        list.createDiv({ cls: `sc-faillabel sc-${m.side}`, text: 'Not Delivered' });
+      }
+      if (m.id && replies.get(m.id)) {
+        const n = replies.get(m.id);
+        list.createDiv({ cls: `sc-replycount sc-${m.side}`, text: `${n} ${n === 1 ? 'Reply' : 'Replies'}` }).onclick = () => this.flash(c.messages.find(x => x.replyTo === m.id));
+      }
+      if (c.style.receipts && !m.failed && lastMine >= 0 && block.includes(c.messages[lastMine])) {
+        const read = list.createDiv('sc-read');
+        read.createEl('b', { text: 'Read ' });
+        read.appendText(clockOf(c.messages[lastMine].time));
+      }
+    });
+    this.paintTyping();
+    if (!scrollToEnd) { list.scrollTop = oldTop; return; }
+    if (animate) {
+      list.scrollTop = oldTop;
+      requestAnimationFrame(() => list.scrollTo({ top: list.scrollHeight, behavior: 'smooth' }));
+    } else {
+      const end = () => { list.scrollTop = list.scrollHeight; };
+      end(); requestAnimationFrame(end);
+    }
+    list.querySelectorAll('img').forEach(el => el.addEventListener('load', () => { list.scrollTop = list.scrollHeight; }));
+  },
+
+  // Three dots on the side you're currently writing as.
+  paintTyping() {
+    if (!this.ui) return;
+    const list = this.ui.list, old = list.querySelector('.sc-typingrow');
+    const on = !!this.ui.input.value.trim();
+    if (old && (!on || !old.hasClass('sc-' + this.chat.side))) old.remove();
+    else if (old || !on) return;
+    if (!on) return;
+    const stick = this.atEnd();
+    const row = list.createDiv(`sc-row sc-typingrow sc-${this.chat.side}`);
+    const b = row.createDiv('sc-stack').createDiv('sc-bubble sc-dots');
+    for (let i = 0; i < 3; i++) b.createSpan();
+    if (stick) list.scrollTop = list.scrollHeight;
+  },
+
+  flash(m) {
+    const row = m && m.id && this.ui.list.querySelector(`[data-id="${m.id}"]`);
+    if (!row) return;
+    row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    row.removeClass('sc-flash'); void row.offsetWidth; row.addClass('sc-flash');
+  },
+
+  // A small copy of a message, used in quotes.
+  miniMessage(parent, m) {
+    if (!m) return parent.createDiv({ cls: 'sc-mini-bubble', text: 'Message removed' });
+    if (isVisual(m) && kindOf(m.file.split('.').pop()) === 'image') return parent.createEl('img', { cls: 'sc-mini-img', attr: { src: this.url(m.file) } });
+    const b = parent.createDiv(`sc-mini-bubble sc-mini-${m.side}`);
+    if (m.voice) {
+      setIcon(b.createSpan(), 'play');
+      const wave = b.createSpan('sc-mini-wave');
+      for (const p of (m.peaks || Array(24).fill(30)).slice(0, 28)) wave.createSpan().style.height = Math.max(3, p * 0.2) + 'px';
+    } else b.setText(summary(m));
+    return b;
+  },
+
+  renderQuote(list, m) {
+    const c = this.chat, from = c.messages.find(x => x.id === m.replyTo), side = from ? from.side : 'them';
+    const insta = c.style.shape === 'grouped';
+    const q = list.createDiv(`sc-quote sc-${side}` + (insta ? ' sc-quote-bar' : ' sc-quote-thread') + ` sc-to-${m.side}`);
+    if (insta) q.createDiv({ cls: 'sc-quote-label', text: `${m.side === 'me' ? 'You' : c.names.them} replied to ${side === m.side ? (m.side === 'me' ? 'yourself' : 'themselves') : side === 'me' ? 'you' : c.names.them}` });
+    const inner = q.createDiv('sc-quote-inner');
+    this.miniMessage(inner, from);
+    inner.onclick = () => this.flash(from);
+  },
+
+  renderNoteQuote(list, m) {
+    const q = list.createDiv(`sc-quote sc-quote-note sc-${m.side}`);
+    q.createDiv({ cls: 'sc-quote-label', text: `${m.side === 'me' ? 'You' : this.chat.names.them} replied to ${m.side === 'me' ? 'their' : 'your'} note` });
+    noteBubble(q, m.note, 'sc-note-quote');
+  },
+
+  renderMessage(row, m, tail, block = [m]) {
+    const stack = row.createDiv('sc-stack');
+    if (block.length > 1) this.renderPhotos(stack, block);
+    else if (m.file) this.renderFile(stack, m, tail);
+    else {
+      const link = findUrl(m.text);
+      if (link) this.renderLink(stack, m, link, tail && m.text.trim() === link);
+      if (!link || m.text.trim() !== link) {
+        const emoji = emojiOnly(m.text);
+        if (emoji && this.chat.style.preset === 'aquarium') this.renderTank(stack, m.text);
+        else {
+          const el = stack.createDiv({ cls: emoji ? 'sc-emoji' : 'sc-bubble' });
+          if (emoji) el.setText(m.text); else richText(el, m.text);
+          if (!emoji && tail) addTail(el);
+        }
+      }
+    }
+    if (this.chat.style.shape === 'sharp') {
+      const path = stack.querySelector('.sc-tail-shape path');
+      if (path) path.setAttribute('d', SHARP_TAIL);
+    }
+    if (m.reaction) {
+      const badge = stack.createDiv('sc-badge ' + (m.side === 'me' ? 'sc-badge-them' : 'sc-badge-me'));
+      badge.createSpan({ text: m.reaction });
+    }
+    this.holdable(row, m, stack, block);
+  },
+
+  // Up to three photos overlap down the screen; four or more fan out as a stack.
+  renderPhotos(stack, block) {
+    const fan = block.length > 3;
+    const box = stack.createDiv(fan ? 'sc-fan' : 'sc-collage');
+    for (const [i, m] of (fan ? block.slice(0, 5) : block).entries()) {
+      const src = this.url(m.file), video = kindOf(m.file.split('.').pop()) === 'video';
+      const card = box.createDiv('sc-photo');
+      card.style.setProperty('--i', i);
+      if (video) { card.createEl('video', { attr: { src: src + '#t=0.1', preload: 'metadata', muted: '', playsinline: '' } }); setIcon(card.createDiv('sc-video-play'), 'play'); }
+      else card.createEl('img', { attr: { src } });
+      card.onclick = () => this.openViewer(m);
+    }
+    if (fan) box.createDiv({ cls: 'sc-fancount', text: block.length + ' photos' });
+  },
+
+  holdable(row, m, stack, block = [m]) {
+    let timer = 0, x = 0, y = 0, held = false;
+    const stop = () => clearTimeout(timer);
+    row.addEventListener('pointerdown', (e) => {
+      held = false; x = e.clientX; y = e.clientY;
+      stop();
+      if (e.button === 0) timer = setTimeout(() => { held = true; this.openActions(m, stack, block); }, 420);
+    });
+    row.addEventListener('pointermove', (e) => { if (Math.hypot(e.clientX - x, e.clientY - y) > 9) stop(); });
+    for (const name of ['pointerup', 'pointercancel', 'pointerleave']) row.addEventListener(name, stop);
+    row.addEventListener('click', (e) => { if (held) { held = false; e.stopPropagation(); e.preventDefault(); } }, true);
+    row.addEventListener('contextmenu', (e) => { e.preventDefault(); stop(); this.openActions(m, stack, block); });
+  },
+
+  openActions(m, stack, block = [m]) {
+    if (this.overlay) return;
+    if (navigator.vibrate) navigator.vibrate(12);
+    const overlay = this.overlay = this.contentEl.createDiv('sc-overlay sc-overlay-' + m.side);
+    overlay.onclick = (e) => { if (e.target === overlay) this.closeActions(); };
+    overlay.onmousedown = (e) => e.preventDefault();
+    const react = (emoji) => {
+      this.closeActions();
+      if (m.reaction === emoji) delete m.reaction; else m.reaction = emoji;
+      this.commit(false);
+    };
+    const pill = overlay.createDiv('sc-reactions');
+    const strip = pill.createDiv('sc-reaction-strip');
+    for (const emoji of ['❤️', '👍', '👎', '😂', '‼️', '❓', '😭', '🔥', '🥺', '✨'])
+      strip.createEl('button', { text: emoji, cls: m.reaction === emoji ? 'sc-picked' : '' }).onclick = () => react(emoji);
+    const more = pill.createEl('button', { cls: 'sc-reaction-more', attr: { 'aria-label': 'All emoji' } });
+    setIcon(more, 'smile');
+    more.onclick = () => {
+      overlay.empty();
+      overlay.addClass('sc-sheet-open');
+      buildPicker(overlay.createDiv('sc-picker sc-sheet'), this, { onText: react });
+    };
+    const ext = m.file ? m.file.split('.').pop() : '';
+    const picture = block.length === 1 && isVisual(m) && kindOf(ext) === 'image';
+    if (picture) {
+      const alert = overlay.createDiv('sc-shot');
+      alert.createDiv({ cls: 'sc-shot-title', text: 'Photo' });
+      alert.createEl('img', { attr: { src: this.url(m.file) } });
+      const two = alert.createDiv('sc-split');
+      two.createEl('button', { text: 'Cancel' }).onclick = () => this.closeActions();
+      two.createEl('button', { text: 'Open' }).onclick = () => { this.closeActions(); this.openViewer(m); };
+    } else {
+      const holder = overlay.createDiv(`sc-held sc-row sc-${m.side}`);
+      holder.appendChild(stack.cloneNode(true));
+    }
+    const items = [['Reply', 'reply', () => this.startReply(m)]];
+    if (isVisual(m) && kindOf(ext) === 'image') {
+      if (!this.plugin.settings.stickers.includes(m.file))
+        items.push(['Attach to stickers', 'sticker', async () => { this.plugin.settings.stickers.push(m.file); await this.plugin.save(); new Notice('Added to your stickers.'); }]);
+      items.push(['Draw on it', 'pencil', () => new DrawPad(this, this.url(m.file)).open()]);
+    }
+    items.push(null);
+    if (!m.file) {
+      items.push(['Edit', 'pencil', () => new EditModal(this, m).open()]);
+      items.push(['Copy', 'copy', () => navigator.clipboard.writeText(m.text)]);
+      if (m.preview) items.push(['Refresh preview', 'refresh-cw', () => { this.tried.delete(m.preview.url); delete m.preview; this.commit(false); }]);
+    } else {
+      items.push([APP ? 'Save to phone' : 'Open in Obsidian', APP ? 'download' : 'external-link', () => this.openFile(m.file)]);
+      if (kindOf(ext) === 'audio' || m.voice || m.song) {
+        items.push([m.voice ? 'Show as song' : 'Show as voice message', 'repeat', () => { this.stopPlayer(); m.voice = !m.voice; this.commit(false); }]);
+        if (!m.voice) {
+          items.push([m.lyricsView ? 'Show cover card' : 'Show lyrics card', 'music', () => { this.stopPlayer(); m.lyricsView = !m.lyricsView; this.commit(false); }]);
+          if (m.song) items.push(['Edit song details', 'pencil', () => new SongModal(this, m).open()]);
+        }
+      }
+    }
+    items.push(['Move to other side', 'arrow-left-right', () => { for (const x of block) x.side = x.side === 'me' ? 'them' : 'me'; this.commit(false); }]);
+    items.push([m.failed ? 'Mark as delivered' : 'Mark as not delivered', 'alert-circle', () => { if (m.failed) delete m.failed; else m.failed = true; this.commit(false); }]);
+    items.push(['Undo send', 'trash', () => {
+      if (this.player && block.includes(this.player.m)) this.stopPlayer();
+      this.chat.messages = this.chat.messages.filter(x => !block.includes(x)); this.commit(false);
+    }]);
+    actionCard(overlay, items, () => this.closeActions());
+  },
+
+  // ---------- replying ----------
+  startReply(m) {
+    this.replying = m;
+    this.paintComposer();
+    this.ui.input.focus();
+  },
+  stopReply() { this.replying = null; this.paintComposer(); },
+  paintComposer() {
+    paintComposerBase.call(this);
+    const q = this.ui.quote, m = this.replying;
+    q.empty();
+    if (m && !this.chat.messages.includes(m)) this.replying = null;
+    this.contentEl.toggleClass('sc-replying', !!this.replying);
+    if (!this.replying) return;
+    this.ui.input.placeholder = 'Reply';
+    q.createDiv({ cls: 'sc-reply-date', text: new Date(m.time).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }) });
+    const line = q.createDiv(`sc-reply-line sc-${m.side}`);
+    this.miniMessage(line, m);
+    uiButton(line, 'sc-reply-x', 'x', 'Cancel reply', () => this.stopReply());
+  },
+  paintAction() { paintActionBase.call(this); this.paintTyping(); },
+
+  push(message) {
+    if (this.replying) {
+      if (!this.replying.id) this.replying.id = newId();
+      message.replyTo = this.replying.id;
+      this.replying = null;
+    }
+    this.fresh.add(message);
+    this.chat.messages.push(message);
+    this.commit(true);
+  },
+
+  async send() {
+    if (this.sending) return;
+    this.sending = true;
+    const chat = this.chat, side = chat.side, items = this.staged.slice(), text = this.ui.input.value.trim();
+    this.draft = this.ui.input.value = '';
+    this.playSound(side);
+    const group = items.filter(x => x.kind === 'image' || x.kind === 'video').length > 1 ? newId() : '';
+    // Pictures first, so they stay together.
+    items.sort((a, b) => (/image|video/.test(b.kind)) - (/image|video/.test(a.kind)));
+    try {
+      for (const x of items) {
+        try {
+          if (x.ready) await x.ready;
+          const path = await this.saveToVault(x.file.name, await x.file.arrayBuffer());
+          const m = { side, file: path, time: Date.now() };
+          if (group && (x.kind === 'image' || x.kind === 'video')) m.group = group;
+          if (x.kind === 'audio') m.song = await this.makeSong(x.info);
+          if (this.chat !== chat) { new Notice('Chat changed. The file was saved but not sent.'); return; }
+          this.unstage(x, false);
+          this.push(m);
+        } catch (e) {
+          new Notice(`Couldn't add ${x.file.name}: ${e.message}`);
+          if (this.chat === chat) { this.unstage(x, false); this.push({ side, text: '📎 ' + x.file.name, failed: true, time: Date.now() }); }
+        }
+      }
+      if (text && this.chat === chat) this.push({ side, text, time: Date.now() });
+    } finally { this.sending = false; }
+    if (this.ui) this.paintComposer();
+  },
+
+  // ---------- voice messages ----------
+  renderVoice(stack, m, src) {
+    const box = stack.createDiv('sc-voice');
+    const paintButton = this.playButton(box, m, src);
+    const wave = box.createDiv('sc-wave');
+    const peaks = m.peaks || Array(36).fill(30);
+    const bars = peaks.map(p => {
+      const bar = wave.createDiv('sc-bar-line');
+      bar.style.height = Math.max(3, p * 0.34) + 'px';
+      return bar;
+    });
+    const time = box.createSpan({ cls: 'sc-voice-time', text: m.dur ? mmss(m.dur) : '' });
+    const paint = () => {
+      paintButton();
+      const a = this.player && this.player.m === m && this.player.audio;
+      const done = a && m.dur ? a.currentTime / m.dur : 0;
+      if (a && a.currentTime) time.setText(mmss(a.currentTime));
+      bars.forEach((bar, i) => bar.toggleClass('sc-played', !a || i / bars.length < done));
+    };
+    paint();
+    if (this.player && this.player.m === m) this.player.paint = paint;
+    wave.onclick = (e) => {
+      const a = this.player && this.player.m === m && this.player.audio;
+      if (!a || !isFinite(a.duration)) return this.toggle(m, src);
+      const r = wave.getBoundingClientRect();
+      a.currentTime = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)) * a.duration;
+    };
+    const last = this.chat.messages[this.chat.messages.indexOf(m) + 1];
+    if (this.chat.style.tail && this.chat.style.shape !== 'grouped' && (!last || last.side !== m.side)) addTail(box);
+    if (!m.peaks) this.fill(m, 'peaks', async () => waveform(await this.read(m.file)));
+    if (!m.dur) this.fill(m, 'dur', async () => {
+      const ctx = new AudioContext();
+      try { return (await ctx.decodeAudioData((await this.read(m.file)).slice(0))).duration; }
+      finally { ctx.close(); }
+    });
+  },
+
+  // ---------- recording, inside the typing bar ----------
+  async startRecording() {
+    if (this.starting || this.recorder) return;
+    this.starting = true;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const rec = new MediaRecorder(stream), parts = [], chat = this.chat, peaks = [], began = Date.now();
+      const ctx = new AudioContext(), meter = ctx.createAnalyser();
+      meter.fftSize = 256;
+      ctx.createMediaStreamSource(stream).connect(meter);
+      const data = new Uint8Array(meter.fftSize);
+      const box = this.ui.input.closest('.sc-box'), bar = box.closest('.sc-bar');
+      bar.addClass('sc-recording');
+      const panel = box.createDiv('sc-recorder');
+      const top = panel.createDiv('sc-rec-top');
+      uiButton(top, 'sc-rec-cancel', 'trash', 'Cancel recording', () => this.stopRecording(true));
+      top.createSpan({ cls: 'sc-rec-name', text: 'Voice message' });
+      const clock = top.createSpan({ cls: 'sc-rec-time', text: '0s' });
+      uiButton(top, 'sc-rec-send', 'arrow-up', 'Send', () => this.stopRecording());
+      const wave = panel.createDiv('sc-rec-wave');
+      wave.createDiv('sc-playhead');
+      const timer = setInterval(() => {
+        meter.getByteTimeDomainData(data);
+        let loud = 0;
+        for (const v of data) loud = Math.max(loud, Math.abs(v - 128));
+        const height = Math.max(3, Math.min(30, loud / 3));
+        peaks.push(height);
+        wave.createSpan().style.height = height + 'px';
+        while (wave.childElementCount > 60) wave.querySelector('span').remove();
+        clock.setText(Math.floor((Date.now() - began) / 1000) + 's');
+      }, 100);
+      const done = () => { clearInterval(timer); ctx.close(); panel.remove(); bar.removeClass('sc-recording'); stream.getTracks().forEach(t => t.stop()); };
+      rec.ondataavailable = (e) => parts.push(e.data);
+      rec.onstop = async () => {
+        done();
+        this.recorder = null;
+        if (rec.discard) return;
+        try {
+          const ext = rec.mimeType.includes('mp4') ? 'm4a' : rec.mimeType.includes('ogg') ? 'ogg' : 'webm';
+          const buf = await new Blob(parts).arrayBuffer();
+          const path = await this.saveToVault(`voice-${Date.now()}.${ext}`, buf);
+          const wavePeaks = await waveform(buf);
+          if (this.chat !== chat) return;
+          this.playSound(chat.side);
+          this.push({ side: chat.side, file: path, voice: true, peaks: wavePeaks, dur: (Date.now() - began) / 1000, time: Date.now() });
+        } catch (e) { new Notice("Couldn't save the voice message: " + e.message); }
+      };
+      rec.start();
+      this.recorder = rec;
+    } catch (e) { new Notice('Microphone not available. You can still attach audio with +.'); }
+    this.starting = false;
+  },
+
+  // ---------- the + bar ----------
+  attachMenu() {
+    const root = this.contentEl;
+    if (root.querySelector('.sc-attach')) return;
+    const veil = root.createDiv('sc-attach');
+    const close = () => veil.remove();
+    veil.onclick = (e) => { if (e.target === veil) close(); };
+    const bar = veil.createDiv('sc-attachbar');
+    bar.style.bottom = `calc(100% - ${this.ui.dock.getBoundingClientRect().top - root.getBoundingClientRect().top}px + 6px)`;
+    const item = (label, icon, fn) => {
+      const b = bar.createEl('button', { cls: 'sc-tool' });
+      setIcon(b.createSpan('sc-tool-icon'), icon);
+      b.createSpan({ text: label });
+      b.onclick = () => { close(); fn(); };
+    };
+    const pick = (accept) => () => this.pickFiles(accept, true, (files) => this.stage(files));
+    item('Photo', 'images', pick('image/*'));
+    item('Video', 'video', pick('video/*'));
+    item('Audio', 'music', pick('audio/*'));
+    item('File', 'files', pick('*/*'));
+    item('Note', 'sticky-note', () => this.pickNote());
+    item('Draw', 'pencil', () => new DrawPad(this).open());
+    item('Sticker', 'sticker', () => { if (!this.ui.panel.hasClass('sc-open')) this.togglePanel(); });
+  },
+
+  pickNote() {
+    const fromPhone = () => this.pickFiles('.md,.markdown,.txt,.pdf,text/plain,text/markdown', true, (files) => this.stage(files));
+    const notes = APP ? [] : this.app.vault.getFiles().filter(f => /^(md|txt)$/.test(f.extension));
+    if (!notes.length) return fromPhone();
+    new NotePicker(this.app, notes, fromPhone, (path) => { this.playSound(this.chat.side); this.push({ side: this.chat.side, file: path, time: Date.now() }); }).open();
+  },
+
+  async sendDrawing(blob) {
+    const chat = this.chat, side = chat.side;
+    try {
+      const path = await this.saveToVault(`drawing-${Date.now()}.png`, await blob.arrayBuffer());
+      if (this.chat !== chat) return;
+      this.playSound(side);
+      this.push({ side, file: path, time: Date.now() });
+    } catch (e) { new Notice("Couldn't send the drawing: " + e.message); }
+  },
+
+  renderHead() {
+    const head = this.ui.head, c = this.chat;
+    head.empty();
+    const button = (cls, icon, label, fn) => {
+      const b = head.createEl('button', { cls: 'sc-headbtn ' + cls, attr: { 'aria-label': label } });
+      setIcon(b, icon);
+      b.onclick = fn;
+    };
+    button('sc-back', 'chevron-left', 'All chats', () => this.goHome());
+    button('sc-menu', 'more-vertical', 'Chat menu', (e) => {
+      const items = [['Chat profile', 'user', () => new SettingsModal(this).open()],
+        ['Text & bubbles', 'sliders-horizontal', () => new StyleModal(this).open()],
+        ['Media, links and audio', 'images', () => new GalleryModal(this).open()]];
+      if (!APP) {
+        const full = this.plugin.settings.full;
+        items.push([full ? 'Exit full screen' : 'Full screen', full ? 'minimize' : 'maximize',
+          async () => { this.plugin.settings.full = !full; this.applyScreen(); await this.plugin.save(); }]);
+      }
+      popup(e, items);
+    });
+    drawAvatar(head, this.app, c.avatar, c.names.them).onclick = () => new AvatarModal(this).open();
+    head.createDiv({ cls: 'sc-name', text: c.names.them + ' ›' }).onclick = () => new SettingsModal(this).open();
+  }
+});
+const createDivEl = (cls) => { const d = document.createElement('div'); d.className = cls; return d; };
+// ---------- cards: songs, Spotify, YouTube Music, Instagram and notes ----------
+const hostIs = (url, re) => re.test(hostOf(url));
+const isSpotify = (u) => hostIs(u, /(^|\.)spotify\.(com|link)$/);
+const isInsta = (u) => hostIs(u, /(^|\.)instagram\.com$/);
+const isYTMusic = (u) => hostOf(u) === 'music.youtube.com';
+async function richPreview(link) {
+  if (isSpotify(link)) {
+    const j = await getJson('https://open.spotify.com/oembed?url=' + encodeURIComponent(link));
+    let color = '#5b6068';
+    try { color = await pickColour((await requestUrl({ url: j.thumbnail_url })).arrayBuffer); } catch (e) { /* keep the grey */ }
+    return { url: link, title: j.title, site: 'Spotify', image: j.thumbnail_url, color };
+  }
+  if (isInsta(link)) {
+    const plain = { url: link, title: /\/reel/.test(link) ? 'Instagram reel' : /\/(p|tv)\//.test(link) ? 'Instagram post' : 'Instagram', site: 'instagram.com', image: '' };
+    try { const p = await linkPreview(link); return p.image ? p : plain; } catch (e) { return plain; }
+  }
+  return linkPreview(link);
+}
+const songCardBase = ChatView.prototype.renderSong;
+const linkCardBase = ChatView.prototype.renderLink;
+const fileCardBase = ChatView.prototype.renderFile;
+
+// A cover with a record sliding out from behind it.
+function vinylCard(stack, cover, title, sub) {
+  const box = stack.createDiv('sc-vinyl');
+  const disc = box.createDiv('sc-disc');
+  if (cover) disc.createEl('img', { attr: { src: cover } }).onerror = (e) => e.target.remove();
+  const front = box.createDiv('sc-sleeve');
+  if (cover) front.createEl('img', { attr: { src: cover } }).onerror = (e) => e.target.remove();
+  const text = front.createDiv('sc-sleeve-text');
+  text.createDiv({ cls: 'sc-title', text: title });
+  if (sub) text.createDiv({ cls: 'sc-sub', text: sub });
+  return { box, front };
+}
+function glassCard(stack, color, cover, title, sub, label) {
+  const card = stack.createDiv('sc-glass');
+  card.style.setProperty('--sc-card', color);
+  card.style.color = textOn(color);
+  const art = card.createDiv('sc-glass-art');
+  if (cover) art.createEl('img', { attr: { src: cover } }).onerror = (e) => e.target.remove(); else art.setText('♫');
+  const mark = card.createDiv('sc-glass-mark');
+  setIcon(mark.createSpan(), 'music');
+  mark.createSpan({ text: label });
+  const foot = card.createDiv('sc-glass-foot'), text = foot.createDiv('sc-rowtext');
+  text.createDiv({ cls: 'sc-title', text: title });
+  if (sub) text.createDiv({ cls: 'sc-sub', text: sub });
+  return { card, foot };
+}
+
+Object.assign(ChatView.prototype, {
+  async fetchPreview(m, link) {
+    if (!this.online || this.tried.has(link)) return;
+    this.tried.add(link);
+    const chat = this.chat;
+    try {
+      const preview = await richPreview(link);
+      if (this.chat !== chat) return this.tried.delete(link);
+      const atEnd = this.atEnd();
+      m.preview = preview;
+      this.commit(atEnd);
+    } catch (e) { /* stays a plain link; tried again next time the chat is opened */ }
+  },
+
+  renderLink(stack, m, link, tail) {
+    const p = m.preview && m.preview.url === link ? m.preview : null;
+    const open = () => window.open(link);
+    if (p && isSpotify(link)) {
+      const { card, foot } = glassCard(stack, p.color || '#5b6068', p.image, p.title, p.site, 'Spotify');
+      setIcon(foot.createDiv('sc-glass-play'), 'play');
+      card.onclick = open;
+      return;
+    }
+    if (p && isYTMusic(link)) {
+      vinylCard(stack, p.image, p.title, p.site).box.onclick = open;
+      return;
+    }
+    if (p && isInsta(link)) {
+      const card = stack.createDiv('sc-igcard');
+      const top = card.createDiv('sc-ig-top');
+      setIcon(top.createSpan('sc-ig-round'), 'chevron-left');
+      const when = top.createSpan('sc-ig-pill');
+      when.createEl('b', { text: 'Instagram' });
+      when.createSpan({ text: clockOf(m.time) });
+      setIcon(top.createSpan('sc-ig-round'), 'more-horizontal');
+      const media = card.createDiv('sc-ig-media');
+      if (p.image) media.createEl('img', { attr: { src: p.image } }).onerror = (e) => e.target.remove();
+      else media.createDiv({ cls: 'sc-ig-empty', text: 'Tap to open' });
+      card.createDiv({ cls: 'sc-ig-title', text: p.title });
+      const bottom = card.createDiv('sc-ig-top');
+      setIcon(bottom.createSpan('sc-ig-round'), 'upload');
+      const mid = bottom.createSpan('sc-ig-pill sc-ig-tools');
+      for (const icon of ['heart', 'info', 'sliders-horizontal']) setIcon(mid.createSpan(), icon);
+      setIcon(bottom.createSpan('sc-ig-round'), 'external-link');
+      card.onclick = open;
+      return;
+    }
+    linkCardBase.call(this, stack, m, link, tail);
+  },
+
+  renderSong(stack, m, src, tail) {
+    const style = this.chat.style.song;
+    if (m.lyricsView || (style !== 'glass' && style !== 'vinyl')) return songCardBase.call(this, stack, m, src, tail);
+    if (!m.song) this.fill(m, 'song', async () => this.makeSong(await songInfo(m.file.split('/').pop(), await this.read(m.file), this.online)));
+    const song = m.song || { title: m.file.split('/').pop(), artist: '', cover: '', color: '#6e6e73' };
+    const cover = this.url(song.cover), active = this.player && this.player.m === m;
+    let paint, el;
+    if (style === 'glass') {
+      const g = glassCard(stack, song.color, cover, song.title, song.artist, 'Music');
+      paint = this.playButton(g.foot, m, src);
+      el = g.card;
+    } else {
+      const v = vinylCard(stack, cover, song.title, song.artist);
+      paint = this.playButton(v.front, m, src);
+      el = v.box;
+      el.toggleClass('sc-spinning', !!active && !this.player.audio.paused);
+    }
+    if (active) {
+      const p = this.player;
+      p.paint = () => { paint(); if (style === 'vinyl') el.toggleClass('sc-spinning', !p.audio.paused); };
+    }
+    el.onclick = () => this.toggle(m, src);
+  },
+
+  renderFile(stack, m, tail) {
+    if (!isNoteFile(m.file) && !/\.sdocx?$/i.test(m.file)) return fileCardBase.call(this, stack, m, tail);
+    if (!this.url(m.file)) return fileCardBase.call(this, stack, m, tail);
+    const readable = isNoteFile(m.file), name = m.file.split('/').pop().replace(/\.[^.]+$/, '');
+    const card = stack.createDiv('sc-notefile');
+    const icon = card.createDiv('sc-noteicon');
+    for (let i = 0; i < 3; i++) icon.createSpan();
+    const text = card.createDiv('sc-rowtext');
+    text.createDiv({ cls: 'sc-title', text: name });
+    text.createDiv({ cls: 'sc-sub', text: readable ? 'Notes' : 'Samsung Notes file' });
+    setIcon(card.createDiv('sc-noteshare'), readable ? 'chevron-right' : 'external-link');
+    if (tail) addTail(card);
+    card.onclick = () => {
+      if (readable) return new NoteReader(this, m).open();
+      new Notice('Samsung Notes files can’t be read here. In Samsung Notes, save it as a text file or PDF and send that.');
+      this.openFile(m.file);
+    };
+  }
+});
+
+// ---------- reading a note without leaving the chat ----------
+function inline(el, text) {
+  const re = /(\*\*[^*]+\*\*|==[^=]+==|\*[^*\n]+\*|`[^`]+`|\[\[[^\]]+\]\])/g;
+  for (const part of text.split(re)) {
+    if (!part) continue;
+    if (part.startsWith('**')) el.createEl('strong', { text: part.slice(2, -2) });
+    else if (part.startsWith('==')) el.createEl('mark', { text: part.slice(2, -2) });
+    else if (part.startsWith('`')) el.createEl('code', { text: part.slice(1, -1) });
+    else if (part.startsWith('[[')) el.createSpan({ cls: 'sc-ent', text: part.slice(2, -2).split('|').pop() });
+    else if (part.startsWith('*') && part.length > 2) el.createEl('em', { text: part.slice(1, -1) });
+    else richText(el, part);
+  }
+}
+function markdown(el, source) {
+  const lines = source.replace(/\r/g, '').replace(/^---\n[\s\S]*?\n---\n/, '').split('\n');
+  for (const line of lines) {
+    let m;
+    if (!line.trim()) el.createDiv('sc-md-gap');
+    else if ((m = line.match(/^(#{1,6})\s+(.*)/))) inline(el.createEl('h' + Math.min(4, m[1].length + 1)), m[2]);
+    else if ((m = line.match(/^\s*[-*+]\s+\[( |x|X)\]\s+(.*)/))) inline(el.createDiv('sc-md-task' + (m[1] === ' ' ? '' : ' sc-done')), m[2]);
+    else if ((m = line.match(/^\s*[-*+]\s+(.*)/))) inline(el.createDiv('sc-md-item'), m[1]);
+    else if ((m = line.match(/^>\s?(.*)/))) inline(el.createDiv('sc-md-quote'), m[1]);
+    else inline(el.createDiv(), line);
+  }
+}
+class NoteReader extends Page {
+  constructor(view, message) { super(view.app); this.view = view; this.message = message; this.title = 'Notes'; this.look = view.chat.theme; }
+  build(el) {
+    const m = this.message, page = el.createDiv('sc-notepage');
+    page.createDiv({ cls: 'sc-notedate', text: new Date(m.time).toLocaleString([], { day: 'numeric', month: 'long', year: 'numeric', hour: 'numeric', minute: '2-digit' }) });
+    page.createEl('h2', { text: m.file.split('/').pop().replace(/\.[^.]+$/, '') });
+    const body = page.createDiv('sc-md');
+    this.view.read(m.file).then(buf => markdown(body, new TextDecoder().decode(buf))).catch(() => body.setText("Couldn't read this note."));
+    bigButton(el, APP ? 'Save to phone' : 'Open in Obsidian', () => { this.close(); this.view.openFile(m.file); }, 'sc-textonly');
+  }
+}
+class NotePicker extends Page {
+  constructor(app, notes, fromPhone, done) { super(app); Object.assign(this, { notes, fromPhone, done }); this.title = 'Send a note'; }
+  build(el) {
+    const search = el.createEl('input', { cls: 'sc-field sc-wide', type: 'search', attr: { placeholder: 'Search notes' } });
+    const card = section(el);
+    const draw = () => {
+      card.empty();
+      const q = search.value.toLowerCase();
+      for (const f of this.notes.filter(f => f.path.toLowerCase().includes(q)).sort((a, b) => b.stat.mtime - a.stat.mtime).slice(0, 60))
+        row(card, { icon: 'sticky-note', label: f.basename, chevron: true, onClick: () => { this.close(); this.done(f.path); } });
+    };
+    search.oninput = draw;
+    draw();
+    bigButton(el, 'Choose a file from my phone', () => { this.close(); this.fromPhone(); }, 'sc-textonly');
+  }
+}
+
+// ---------- drawing pad ----------
+const PENS = { pen: { width: 4, alpha: 1 }, fine: { width: 2, alpha: 1 }, marker: { width: 18, alpha: 0.4 }, eraser: { width: 26, alpha: 1 } };
+class DrawPad extends Sheet {
+  constructor(view, under) { super(view.app); Object.assign(this, { view, under, strokes: [], redo: [], tool: 'pen', color: '#111111', scale: 1 }); }
+  open() { this.modalEl.addClass('sc-page'); this.containerEl.addClass('sc-page-wrap'); super.open(); }
+  onOpen() {
+    const el = this.contentEl;
+    el.addClass('sc-ui', 'sc-draw');
+    const top = el.createDiv('sc-navbar');
+    uiButton(top, 'sc-circle', 'x', 'Close', () => this.close());
+    const history = top.createDiv('sc-history');
+    const undo = uiButton(history, '', 'undo', 'Undo', () => { if (this.strokes.length) { this.redo.push(this.strokes.pop()); paint(); } });
+    const again = uiButton(history, '', 'redo', 'Redo', () => { if (this.redo.length) { this.strokes.push(this.redo.pop()); paint(); } });
+    top.createDiv({ cls: 'sc-navtitle', text: 'Markup' });
+    uiButton(top, 'sc-circle sc-tick', 'check', 'Send', () => {
+      if (!this.strokes.length && !this.under) return new Notice('Draw something first.');
+      canvas.toBlob(blob => { this.view.sendDrawing(blob); this.close(); }, 'image/png');
+    });
+    const paper = el.createDiv('sc-paper');
+    const canvas = paper.createEl('canvas');
+    // Strokes go on their own layer so the eraser never removes the photo underneath.
+    const ink = document.createElement('canvas');
+    let back = null;
+    const stroke = (g, s) => {
+      g.save();
+      g.globalCompositeOperation = s.tool === 'eraser' ? 'destination-out' : 'source-over';
+      g.globalAlpha = PENS[s.tool].alpha;
+      g.strokeStyle = s.color; g.lineWidth = PENS[s.tool].width * this.scale; g.lineCap = g.lineJoin = 'round';
+      g.beginPath();
+      const p = s.points;
+      g.moveTo(p[0][0], p[0][1]);
+      for (let i = 1; i < p.length - 1; i++) g.quadraticCurveTo(p[i][0], p[i][1], (p[i][0] + p[i + 1][0]) / 2, (p[i][1] + p[i + 1][1]) / 2);
+      g.lineTo(p[p.length - 1][0] + .01, p[p.length - 1][1]);
+      g.stroke();
+      g.restore();
+    };
+    const paint = () => {
+      const g = canvas.getContext('2d'), i = ink.getContext('2d');
+      i.clearRect(0, 0, ink.width, ink.height);
+      for (const s of this.strokes) stroke(i, s);
+      g.fillStyle = '#ffffff'; g.fillRect(0, 0, canvas.width, canvas.height);
+      if (back) g.drawImage(back, 0, 0, canvas.width, canvas.height);
+      g.drawImage(ink, 0, 0);
+      undo.disabled = !this.strokes.length; again.disabled = !this.redo.length;
+    };
+    const size = (w, h) => { canvas.width = ink.width = w; canvas.height = ink.height = h; this.scale = w / canvas.getBoundingClientRect().width || 1; paint(); };
+    requestAnimationFrame(() => {
+      if (this.under) {
+        const img = new Image();
+        img.onload = () => { back = img; const k = Math.min(1, 1600 / Math.max(img.width, img.height)); size(img.width * k, img.height * k); };
+        img.src = this.under;
+      } else {
+        const r = paper.getBoundingClientRect();
+        canvas.style.width = '100%'; canvas.style.height = '100%';
+        size(r.width * 2, r.height * 2);
+        this.scale = 2;
+      }
+    });
+    let live = null;
+    const at = (e) => { const r = canvas.getBoundingClientRect(); this.scale = canvas.width / r.width; return [(e.clientX - r.left) * this.scale, (e.clientY - r.top) * this.scale]; };
+    canvas.onpointerdown = (e) => { canvas.setPointerCapture(e.pointerId); live = { tool: this.tool, color: this.color, points: [at(e)] }; this.strokes.push(live); this.redo = []; paint(); };
+    canvas.onpointermove = (e) => { if (live) { live.points.push(at(e)); paint(); } };
+    canvas.onpointerup = canvas.onpointercancel = () => { live = null; };
+    for (const name of ['touchstart', 'touchmove']) el.addEventListener(name, e => e.stopPropagation());
+
+    const dock = el.createDiv('sc-pens');
+    const colorDot = () => dock.style.setProperty('--sc-ink', this.color);
+    for (const tool of Object.keys(PENS)) {
+      const b = dock.createEl('button', { cls: `sc-pen sc-pen-${tool}` + (this.tool === tool ? ' sc-chosen' : ''), attr: { 'aria-label': tool } });
+      b.createSpan('sc-pen-tip'); b.createSpan('sc-pen-band');
+      b.onclick = () => { this.tool = tool; dock.querySelectorAll('.sc-pen').forEach(x => x.toggleClass('sc-chosen', x === b)); };
+    }
+    const dots = dock.createDiv('sc-inks');
+    for (const c of ['#111111', '#157efb', '#53d769', '#fecb2e', '#fc3d39', '#ff7ab6']) {
+      const b = dots.createEl('button', { attr: { 'aria-label': 'Colour ' + c } });
+      b.style.background = c;
+      b.onclick = () => { this.color = c; colorDot(); };
+    }
+    const any = dots.createEl('input', { type: 'color', attr: { 'aria-label': 'Any colour' } });
+    any.value = this.color;
+    any.oninput = () => { this.color = any.value; colorDot(); };
+    colorDot();
+  }
+  onClose() { this.contentEl.empty(); }
+}
+
+// ---------- home: notes row, pinned chats that stay in the list ----------
+Object.assign(HomeView.prototype, {
+  async load() {
+    const run = ++this.run, chats = [];
+    for (const file of this.app.vault.getFiles().filter(f => f.extension === EXT)) {
+      try {
+        const c = JSON.parse(await this.app.vault.cachedRead(file));
+        const messages = c.messages || [];
+        chats.push({
+          file, name: (c.names && c.names.them) || file.basename, avatar: c.avatar, myAvatar: c.myAvatar, note: noteOf(c), status: c.status, pinned: c.pinned, unread: c.unread,
+          last: messages[messages.length - 1], time: messages.length ? messages[messages.length - 1].time : file.stat.ctime,
+          words: messages.map(m => m.text || '').join(' ').toLowerCase()
+        });
+      } catch (e) { chats.push({ file, name: file.basename, time: 0, words: '' }); }
+    }
+    if (run !== this.run) return;
+    this.chats = chats.sort((a, b) => b.time - a.time);
+    this.draw();
+  },
+
+  draw() {
+    const body = this.body, q = this.query;
+    body.empty();
+    const all = this.chats || [];
+    const chats = all.filter(c => !q || c.name.toLowerCase().includes(q) || c.words.includes(q));
+    if (!q) this.drawNotes(body, all);
+    if (!chats.length) body.createDiv({ cls: 'sc-empty', text: q ? 'Nothing found' : 'Tap the pencil to start a chat' });
+    const bind = (el, chat) => {
+      el.onclick = (e) => this.editing ? this.menu(e, chat) : this.leaf.openFile(chat.file);
+      el.oncontextmenu = (e) => { e.preventDefault(); this.menu(e, chat); };
+    };
+    const grid = body.createDiv('sc-grid');
+    for (const chat of chats.filter(c => c.pinned && !q)) {
+      const cell = grid.createDiv('sc-pin');
+      drawAvatar(cell.createDiv('sc-pin-face'), this.app, chat.avatar, chat.name, 'sc-avatar-pin');
+      const label = cell.createDiv('sc-pin-label');
+      if (chat.unread) label.createSpan('sc-dot');
+      label.createSpan({ cls: 'sc-pin-name', text: chat.name });
+      bind(cell, chat);
+    }
+    chats.forEach((chat, i) => {
+      const row = body.createDiv('sc-item');
+      row.style.setProperty('--i', Math.min(i, 10));
+      row.createSpan('sc-dot' + (chat.unread ? '' : ' sc-hidden'));
+      drawAvatar(row, this.app, chat.avatar, chat.name, 'sc-avatar-row');
+      const main = row.createDiv('sc-item-main');
+      const line = main.createDiv('sc-item-line');
+      const name = line.createDiv({ cls: 'sc-item-name', text: chat.name });
+      if (chat.pinned) setIcon(name.createSpan('sc-pinmark'), 'pin');
+      const time = line.createDiv({ cls: 'sc-item-time', text: chat.last ? when(chat.time) : '' });
+      setIcon(time.createSpan('sc-chevron'), 'chevron-right');
+      main.createDiv({ cls: 'sc-item-last', text: preview(chat.last) });
+      bind(row, chat);
+    });
+  },
+
+  drawNotes(body, chats) {
+    const tray = body.createDiv('sc-tray-notes');
+    const cell = (name, avatar, n, onClick) => {
+      const c = tray.createDiv('sc-notecell');
+      if (n) noteBubble(c, n, 'sc-note-float');
+      drawAvatar(c, this.app, avatar, name, 'sc-avatar-note');
+      c.createDiv({ cls: 'sc-notename', text: name });
+      c.onclick = onClick;
+      return c;
+    };
+    const st = this.plugin.settings, mine = st.myNote || null;
+    const myFace = (chats.find(c => c.myAvatar) || {}).myAvatar || '';
+    const me = { name: 'Me', avatar: myFace };
+    const write = () => new NoteComposer(this.app, me, async (n) => { st.myNote = n; await this.plugin.save(); this.draw(); }).open();
+    const mineCell = cell('Your note', myFace, mine || { text: 'Note…' }, () => {
+      if (!mine) return write();
+      new NoteSheet(this.app, me, mine, { create: write, remove: async () => { st.myNote = null; await this.plugin.save(); this.draw(); } }).open();
+    });
+    if (!mine) mineCell.addClass('sc-nonote');
+    for (const chat of chats.filter(c => c.note))
+      cell(chat.name, chat.avatar, chat.note, () => this.replyNote(chat));
+  },
+
+  replyNote(chat) {
+    const person = { name: chat.name, avatar: chat.avatar };
+    new NoteReply(this.app, person, chat.note, {
+      edit: () => this.editNote(chat),
+      send: async (text) => {
+        await this.update(chat, c => {
+          c.messages = c.messages || [];
+          c.messages.push({ side: 'me', text, note: { text: chat.note.text, color: chat.note.color || '', song: chat.note.song || '' }, time: Date.now() });
+        });
+        this.leaf.openFile(chat.file);
+      }
+    }).open();
+  },
+
+  editNote(chat) {
+    const person = { name: chat.name, avatar: chat.avatar };
+    const write = () => new NoteComposer(this.app, person, n => this.update(chat, c => setNote(c, n))).open();
+    if (!chat.note) return write();
+    new NoteSheet(this.app, person, chat.note, { create: write, remove: () => this.update(chat, c => setNote(c, null)) }).open();
+  },
+
+  menu(e, chat) {
+    popup(e, [
+      [chat.pinned ? 'Unpin' : 'Pin to top', 'pin', () => this.update(chat, c => { c.pinned = !chat.pinned; })],
+      [chat.unread ? 'Mark as read' : 'Mark as unread', 'circle', () => this.update(chat, c => { c.unread = !chat.unread; })],
+      [chat.note ? 'Edit note' : 'Add a note', 'message-square', () => this.editNote(chat)],
+      ['Rename', 'pencil', () => new AskModal(this.app, 'Name', chat.name, v => {
+        if (v) this.update(chat, c => { c.names = Object.assign({ me: 'Me' }, c.names, { them: v }); });
+      }).open()],
+      null,
+      ['Delete chat', 'trash', () => new ConfirmModal(this.app, `Delete the chat with ${chat.name}? Attached files are kept.`,
+        () => this.app.fileManager.trashFile(chat.file)).open()]
+    ]);
+  }
+});
+
+// ---------- iOS style alerts ----------
+class Alert extends Sheet {
+  open() { this.modalEl.addClass('sc-alert'); this.containerEl.addClass('sc-alert-wrap'); super.open(); }
+  body(title, sub) {
+    const el = this.contentEl;
+    el.empty(); el.addClass('sc-ui');
+    el.createDiv({ cls: 'sc-alert-title', text: title });
+    if (sub) el.createDiv({ cls: 'sc-alert-sub', text: sub });
+    return el;
+  }
+  buttons(el, ok, fn, danger) {
+    const two = el.createDiv('sc-split');
+    two.createEl('button', { text: 'Cancel' }).onclick = () => this.close();
+    const b = two.createEl('button', { text: ok, cls: 'sc-ok' + (danger ? ' sc-danger' : '') });
+    b.onclick = fn;
+    return b;
+  }
+  onClose() { this.contentEl.empty(); }
+}
+class AskModal extends Alert {
+  constructor(app, title, value, done) { super(app); this.heading = title; this.value = value; this.done = done; }
+  onOpen() {
+    const chat = this.heading === 'Who is this chat with?';
+    const el = this.body(chat ? 'New Chat' : this.heading, chat ? 'Enter a name for this chat.' : '');
+    const input = el.createEl('input', { cls: 'sc-alert-input', type: 'text', attr: { placeholder: chat ? 'Name' : '' } });
+    input.value = this.value;
+    const finish = () => { this.close(); this.done(input.value.trim()); };
+    const ok = this.buttons(el, 'Save', finish);
+    const check = () => { ok.disabled = chat && !input.value.trim(); };
+    check();
+    input.oninput = check;
+    input.onkeydown = (e) => { if (e.key === 'Enter' && !ok.disabled) finish(); };
+    setTimeout(() => input.focus(), 250);
+  }
+}
+class ConfirmModal extends Alert {
+  constructor(app, text, done, label = 'Delete') { super(app); this.text = text; this.done = done; this.label = label; }
+  onOpen() {
+    const el = this.body(this.label + '?', this.text);
+    this.buttons(el, this.label, () => { this.close(); this.done(); }, true);
+  }
+}
+// ---------- media, links, music and files ----------
+class GalleryModal extends Page {
+  constructor(view) { super(view.app); this.view = view; this.tab = 'Media'; this.title = 'Shared'; this.look = view.chat.theme; this.focus = 0; }
+  build(el) {
+    const view = this.view, messages = view.chat.messages.slice().reverse();
+    const tabs = el.createDiv('sc-mtabs');
+    for (const [name, icon] of [['Media', 'layout-grid'], ['Links', 'globe'], ['Music', 'music'], ['Files', 'files']]) {
+      const b = uiButton(tabs, name === this.tab ? 'sc-chosen' : '', icon, name, () => { this.tab = name; this.host = null; this.redraw(); });
+      b.createSpan({ text: name });
+    }
+    const group = (m) => {
+      if (!m.file) return null;
+      const kind = m.voice || m.song ? 'audio' : kindOf(m.file.split('.').pop());
+      return kind === 'audio' ? 'Music' : kind === 'file' ? 'Files' : 'Media';
+    };
+    const mine = messages.filter(m => group(m) === this.tab);
+    if (this.tab === 'Links') return this.links(el, messages);
+    if (!mine.length) return el.createDiv({ cls: 'sc-empty', text: 'Nothing here yet' });
+    if (this.tab === 'Media') {
+      const grid = el.createDiv('sc-grid3');
+      for (const m of mine) {
+        const src = view.url(m.file), cell = grid.createDiv('sc-thumb');
+        if (kindOf(m.file.split('.').pop()) === 'video') { cell.createEl('video', { attr: { src: src + '#t=0.1', muted: '', preload: 'metadata' } }); setIcon(cell.createSpan('sc-thumb-mark'), 'play'); }
+        else cell.createEl('img', { attr: { src } });
+        if (m.group) setIcon(cell.createSpan('sc-thumb-mark'), 'copy');
+        cell.onclick = () => { this.close(); view.openViewer(m); };
+      }
+    } else if (this.tab === 'Music') this.music(el, mine);
+    else {
+      const card = section(el);
+      for (const m of mine) row(card, { icon: 'files', label: (m.book && m.book.title) || m.file.split('/').pop(), chevron: true,
+        onClick: () => { this.close(); if (isNoteFile(m.file)) new NoteReader(view, m).open(); else view.openViewer(m); } });
+    }
+  }
+
+  links(el, messages) {
+    const groups = new Map();
+    for (const m of messages) {
+      const link = !m.file && findUrl(m.text);
+      if (!link) continue;
+      const host = hostOf(link);
+      if (!groups.has(host)) groups.set(host, []);
+      groups.get(host).push({ link, p: m.preview });
+    }
+    if (!groups.size) return el.createDiv({ cls: 'sc-empty', text: 'Nothing here yet' });
+    if (this.host && groups.has(this.host)) {
+      uiButton(el, 'sc-mini sc-allgroups', 'chevron-left', 'All collections', () => { this.host = null; this.redraw(); }).createSpan({ text: 'All collections' });
+      const card = section(el, this.host);
+      for (const x of groups.get(this.host)) row(card, { icon: 'globe', label: (x.p && x.p.title) || x.link, desc: x.link, chevron: true, onClick: () => window.open(x.link) });
+      return;
+    }
+    const wrap = el.createDiv('sc-collections');
+    const colors = ['#ffe94d', '#ff4f36', '#b9a7ff', '#7fd3a3', '#8ec5ff'];
+    let n = 0;
+    for (const [host, items] of groups) {
+      const box = wrap.createDiv('sc-collection'), stack = box.createDiv('sc-linkstack');
+      items.slice(0, 3).reverse().forEach((x, i, list) => {
+        const card = stack.createDiv('sc-linkcard sc-depth-' + (list.length - 1 - i));
+        const top = card.createDiv('sc-linkcard-top');
+        top.style.background = (x.p && x.p.color) || colors[(n + i) % colors.length];
+        if (x.p && x.p.image) top.createEl('img', { attr: { src: x.p.image } });
+        card.createDiv({ cls: 'sc-linkcard-title', text: (x.p && x.p.title) || x.link });
+      });
+      n++;
+      box.createDiv({ cls: 'sc-collection-name', text: host.split('.')[0] });
+      const tags = box.createDiv('sc-collection-tags');
+      tags.createSpan({ text: `${items.length} link${items.length === 1 ? '' : 's'}` });
+      box.onclick = () => { this.host = host; this.redraw(); };
+    }
+  }
+
+  // A cover carousel, then the playlist, like a music app.
+  music(el, tracks) {
+    const view = this.view;
+    this.focus = Math.min(this.focus, tracks.length - 1);
+    const flow = el.createDiv('sc-flow');
+    const info = (m) => m.song || { title: m.voice ? 'Voice message' : m.file.split('/').pop(), artist: m.voice ? clockOf(m.time) : '', cover: '', color: '#5b6068' };
+    const cards = tracks.map((m) => {
+      const song = info(m), card = flow.createDiv('sc-flowcard'), cover = view.url(song.cover);
+      card.style.background = song.color || '#5b6068';
+      if (cover) card.createEl('img', { attr: { src: cover } }); else setIcon(card.createSpan('sc-flow-icon'), m.voice ? 'mic' : 'music');
+      const text = card.createDiv('sc-flow-text');
+      text.createDiv({ cls: 'sc-title', text: song.title });
+      text.createDiv({ cls: 'sc-sub', text: song.artist });
+      return card;
+    });
+    const place = () => cards.forEach((card, i) => {
+      const d = i - this.focus, a = Math.abs(d);
+      card.style.transform = `translateX(${d ? Math.sign(d) * (80 + a * 26) : 0}px) perspective(600px) rotateY(${d ? -Math.sign(d) * 38 : 0}deg) scale(${d ? 0.82 : 1})`;
+      card.style.zIndex = String(100 - a);
+      card.style.opacity = a > 4 ? '0' : String(1 - a * 0.14);
+    });
+    place();
+    let x = null;
+    flow.onpointerdown = (e) => { x = e.clientX; };
+    flow.onpointerup = (e) => {
+      if (x === null) return;
+      const dx = e.clientX - x; x = null;
+      if (Math.abs(dx) > 30) this.focus = Math.max(0, Math.min(tracks.length - 1, this.focus + (dx < 0 ? 1 : -1) * Math.max(1, Math.round(Math.abs(dx) / 90))));
+      else {
+        const hit = cards.indexOf(e.target.closest('.sc-flowcard'));
+        if (hit === this.focus) play(hit); else if (hit >= 0) this.focus = hit;
+      }
+      place();
+    };
+    const play = (i) => {
+      this.focus = i; place();
+      view.queue = tracks.slice(i + 1);
+      view.toggle(tracks[i], view.url(tracks[i].file));
+      this.paintPlaying();
+    };
+    el.createDiv({ cls: 'sc-pl-title', text: `Music with ${view.chat.names.them}` });
+    el.createDiv({ cls: 'sc-pl-sub', text: `${tracks.length} track${tracks.length === 1 ? '' : 's'}` });
+    const two = el.createDiv('sc-pl-buttons');
+    uiButton(two, '', 'play', 'Play', () => play(0)).createSpan({ text: 'Play' });
+    uiButton(two, '', 'shuffle', 'Shuffle', () => {
+      const order = tracks.slice().sort(() => Math.random() - 0.5);
+      view.queue = order.slice(1);
+      view.toggle(order[0], view.url(order[0].file));
+      this.paintPlaying();
+    }).createSpan({ text: 'Shuffle' });
+    const list = el.createDiv('sc-pl');
+    tracks.forEach((m, i) => {
+      const song = info(m), r = list.createDiv('sc-pl-row'), art = r.createDiv('sc-thumbart'), cover = view.url(song.cover);
+      if (cover) art.createEl('img', { attr: { src: cover } }); else art.setText('♫');
+      const text = r.createDiv('sc-rowtext');
+      text.createDiv({ cls: 'sc-title', text: song.title });
+      text.createDiv({ cls: 'sc-sub', text: song.artist });
+      r.onclick = () => play(i);
+    });
+    const mini = el.createDiv('sc-miniplayer');
+    this.paintPlaying = () => {
+      mini.empty();
+      const p = view.player;
+      mini.toggleClass('sc-on', !!p);
+      if (!p) return;
+      const song = info(p.m), art = mini.createDiv('sc-thumbart'), cover = view.url(song.cover);
+      if (cover) art.createEl('img', { attr: { src: cover } }); else art.setText('♫');
+      mini.createDiv({ cls: 'sc-rowtext sc-title', text: song.title });
+      uiButton(mini, '', p.audio.paused ? 'play' : 'pause', 'Play or pause', () => { if (p.audio.paused) p.audio.play(); else p.audio.pause(); setTimeout(this.paintPlaying, 60); });
+      uiButton(mini, '', 'skip-forward', 'Next', () => { view.playNext(); this.paintPlaying(); });
+    };
+    this.paintPlaying();
+    view.onTrack = () => { if (mini.isConnected) this.paintPlaying(); };
+  }
+}
+const toggleBase = ChatView.prototype.toggle;
+ChatView.prototype.toggle = function (m, src) {
+  const same = this.player && this.player.m === m;
+  toggleBase.call(this, m, src);
+  if (!same && this.player) this.player.audio.onended = () => { this.stopPlayer(); this.playNext(); if (this.ui) this.renderList(false); };
+};
+ChatView.prototype.playNext = function () {
+  const next = this.queue && this.queue.shift();
+  if (next && this.chat.messages.includes(next)) this.toggle(next, this.url(next.file));
+  else this.stopPlayer();
+  if (this.onTrack) this.onTrack();
+};
+
+// ---------- the profile screen behind a chat's name ----------
+const PROFILE_STYLES = { insta: 'Instagram', card: 'Profile card', fb: 'Facebook', discord: 'Discord' };
+function profileHeader(page, el) {
+  const view = page.view, chat = view.chat, style = chat.profileStyle || 'insta';
+  const save = () => view.commit(false), redo = () => { save(); page.redraw(); };
+  const pick = el.createDiv('sc-pills');
+  for (const [key, name] of Object.entries(PROFILE_STYLES)) pick.createEl('button', { text: name, cls: key === style ? 'sc-chosen' : '' }).onclick = () => { chat.profileStyle = key; redo(); };
+  const box = el.createDiv('sc-prof sc-prof-' + style);
+  const media = chat.messages.filter(isVisual).reverse();
+  const banner = view.url(chat.banner) || view.url(chat.theme.bgImage);
+  if (style === 'discord') {
+    const b = box.createDiv('sc-banner');
+    if (banner) b.style.backgroundImage = `url("${banner}")`;
+    b.onclick = () => view.choose('image/*', p => { chat.banner = p; redo(); });
+  }
+  if (style === 'card' && banner) box.style.backgroundImage = `linear-gradient(rgba(40,32,36,.25), rgba(20,18,20,.92) 75%), url("${banner}")`;
+  const head = box.createDiv('sc-prof-head');
+  const face = head.createDiv('sc-prof-face');
+  drawAvatar(face, view.app, chat.avatar, chat.names.them, 'sc-avatar-prof').onclick = () => view.choose('image/*', p => { chat.avatar = p; redo(); });
+  const person = { name: chat.names.them, avatar: chat.avatar };
+  const write = () => new NoteComposer(view.app, person, n => { setNote(chat, n); redo(); }).open();
+  const current = noteOf(chat);
+  const bubble = noteBubble(face, current || { text: 'Note…' }, 'sc-prof-note' + (current ? '' : ' sc-nonote'));
+  bubble.onclick = () => {
+    if (!current) return write();
+    new NoteSheet(view.app, person, current, { create: write, remove: () => { setNote(chat, null); redo(); } }).open();
+  };
+  const stats = [[media.length, style === 'card' ? 'PHOTOS' : 'media'], [chat.messages.length, style === 'card' ? 'MESSAGES' : 'messages'],
+    [chat.messages.filter(m => !m.file && findUrl(m.text)).length, style === 'card' ? 'LINKS' : 'links']];
+  const counts = () => {
+    const s = head.createDiv('sc-stats');
+    for (const [n, label] of stats) { const c = s.createDiv(); c.createEl('b', { text: String(n) }); c.createSpan({ text: label }); }
+  };
+  if (style === 'insta') counts();
+  head.createDiv({ cls: 'sc-prof-name', text: chat.names.them });
+  const bio = head.createDiv('sc-prof-bio' + (chat.bio ? '' : ' sc-faint'));
+  if (chat.bio) richText(bio, chat.bio); else bio.setText('Add a bio');
+  bio.onclick = () => new AskModal(view.app, 'Bio', chat.bio || '', v => { chat.bio = v; redo(); }).open();
+  if (style === 'card') counts();
+  if (style === 'fb') {
+    const lines = box.createDiv('sc-prof-lines');
+    for (const [icon, text] of [['message-square', `${chat.messages.length} messages`], ['images', `${media.length} photos and videos`],
+      ['pin', chat.pinned ? 'Pinned to top' : 'Not pinned'], ['user', `You are “${chat.names.me}” here`]]) {
+      const l = lines.createDiv(); setIcon(l.createSpan(), icon); l.createSpan({ text });
+    }
+  }
+  if (style === 'discord') {
+    const t = head.createDiv('sc-badges');
+    for (const x of [`💬 ${chat.messages.length}`, `🖼️ ${media.length}`, chat.pinned ? '📌' : '✨']) t.createSpan({ text: x });
+  }
+  const actions = box.createDiv('sc-prof-actions');
+  actions.createEl('button', { text: 'Message' }).onclick = () => page.close();
+  actions.createEl('button', { text: 'Text & bubbles' }).onclick = () => { page.close(); new StyleModal(view).open(); };
+  uiButton(actions, 'sc-prof-more', 'images', 'Shared media', () => { page.close(); new GalleryModal(view).open(); });
+  if (media.length) {
+    const strip = box.createDiv('sc-highlights');
+    for (const m of media.slice(0, style === 'fb' ? 3 : 8)) {
+      const h = strip.createDiv('sc-highlight'), src = view.url(m.file);
+      if (kindOf(m.file.split('.').pop()) === 'video') h.createEl('video', { attr: { src: src + '#t=0.1', muted: '' } });
+      else h.createEl('img', { attr: { src } });
+      h.onclick = () => { page.close(); view.openViewer(m); };
+    }
+  }
+}
 module.exports = class SelfChatPlugin extends Plugin {
   save() { return this.saveData(this.settings); }
   refreshViews() {
@@ -2014,6 +3739,7 @@ module.exports = class SelfChatPlugin extends Plugin {
     PLUGIN = this;
     this.settings = Object.assign({ lift: 0, online: true, mode: 'obsidian', full: false, newLook: null, giphyKey: '', stickers: [], recent: [],
       palette: { on: false, seed: '#8e7cc3', variant: 'soft' } }, await this.loadData());
+    applyFonts(this);
     this.registerView(VIEW, leaf => new ChatView(leaf, this));
     this.registerView(HOME, leaf => new HomeView(leaf, this));
     this.registerExtensions([EXT], VIEW);
